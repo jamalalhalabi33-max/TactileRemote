@@ -162,7 +162,6 @@ fun DpadDisc(
                             delay(350)
                             while (isActive) {
                                 onSendKey(hitKey)
-                                TactileHaptics.dpadTick(view)
                                 delay(90)
                             }
                         }

@@ -37,7 +37,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,7 +63,6 @@ fun TouchpadDisc(
     modifier: Modifier = Modifier
 ) {
     val isDark = LocalThemeIsDark.current
-    val view = LocalView.current
     val scope = rememberCoroutineScope()
 
     val scaleAnim = remember { Animatable(1f) }
@@ -131,7 +129,6 @@ fun TouchpadDisc(
 
                     // Pointer sensitivity multiplier (empirically calibrated for responsive 4K TV navigation)
                     val sensitivity = 1.35f
-                    var accumulatedHaptic = 0f
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -146,16 +143,10 @@ fun TouchpadDisc(
                             val dy = (curY - lastY) * sensitivity
                             val stepDist = hypot(curX - lastX, curY - lastY)
                             totalMoved += stepDist
-                            accumulatedHaptic += stepDist
 
                             if (stepDist > 0.5f) {
                                 onPointerMove(dx, dy, false)
                                 touchPos = change.position
-
-                                if (accumulatedHaptic >= 45f) {
-                                    TactileHaptics.volumeTick(view)
-                                    accumulatedHaptic = 0f
-                                }
                             }
                             lastX = curX
                             lastY = curY
@@ -175,7 +166,6 @@ fun TouchpadDisc(
                     val elapsed = System.currentTimeMillis() - startTime
                     // If finger barely moved and released quickly -> TAP TO CLICK
                     if (totalMoved < 15f && elapsed < 280) {
-                        TactileHaptics.okClick(view)
                         onPointerClick()
                     }
 

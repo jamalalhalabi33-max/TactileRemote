@@ -290,7 +290,6 @@ private fun VolumeSection(
                             delay(350)
                             while (isActive) {
                                 onSendKey(key)
-                                TactileHaptics.volumeTick(view)
                                 delay(90)
                             }
                         }
