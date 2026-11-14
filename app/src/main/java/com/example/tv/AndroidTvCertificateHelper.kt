@@ -20,51 +20,62 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
 object AndroidTvCertificateHelper {
+    private val cacheMutex = Mutex()
+    @Volatile
+    private var cachedContextPair: Pair<SSLContext, X509Certificate>? = null
+
     suspend fun getOrCreateSslContext(storage: TvStorage): Pair<SSLContext, X509Certificate> {
-        val (certB64, keyB64) = storage.getAtvCredentials()
-        val keyPair: KeyPair
-        val cert: X509Certificate
+        cachedContextPair?.let { return it }
+        return cacheMutex.withLock {
+            cachedContextPair?.let { return@withLock it }
+            val (certB64, keyB64) = storage.getAtvCredentials()
+            val keyPair: KeyPair
+            val cert: X509Certificate
 
-        if (certB64 != null && keyB64 != null) {
-            val keyBytes = Base64.decode(keyB64, Base64.DEFAULT)
-            val certBytes = Base64.decode(certB64, Base64.DEFAULT)
-            val kf = KeyFactory.getInstance("RSA")
-            val privKey = kf.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
-            val cf = CertificateFactory.getInstance("X.509")
-            cert = cf.generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
-            keyPair = KeyPair(cert.publicKey, privKey)
-        } else {
-            val kpg = KeyPairGenerator.getInstance("RSA")
-            kpg.initialize(2048, SecureRandom())
-            keyPair = kpg.generateKeyPair()
-            cert = generateSelfSignedCertificate(keyPair)
-            storage.saveAtvCredentials(
-                certDerB64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP),
-                keyDerB64 = Base64.encodeToString(keyPair.private.encoded, Base64.NO_WRAP)
-            )
+            if (certB64 != null && keyB64 != null) {
+                val keyBytes = Base64.decode(keyB64, Base64.DEFAULT)
+                val certBytes = Base64.decode(certB64, Base64.DEFAULT)
+                val kf = KeyFactory.getInstance("RSA")
+                val privKey = kf.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+                val cf = CertificateFactory.getInstance("X.509")
+                cert = cf.generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+                keyPair = KeyPair(cert.publicKey, privKey)
+            } else {
+                val kpg = KeyPairGenerator.getInstance("RSA")
+                kpg.initialize(2048, SecureRandom())
+                keyPair = kpg.generateKeyPair()
+                cert = generateSelfSignedCertificate(keyPair)
+                storage.saveAtvCredentials(
+                    certDerB64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP),
+                    keyDerB64 = Base64.encodeToString(keyPair.private.encoded, Base64.NO_WRAP)
+                )
+            }
+
+            val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setKeyEntry("atv_client", keyPair.private, "tactile".toCharArray(), arrayOf(cert))
+            }
+
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(keyStore, "tactile".toCharArray())
+            }
+
+            val trustAllManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+            }
+
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(kmf.keyManagers, arrayOf<TrustManager>(trustAllManager), SecureRandom())
+            }
+
+            Pair(sslContext, cert).also { cachedContextPair = it }
         }
-
-        val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-            load(null, null)
-            setKeyEntry("atv_client", keyPair.private, "tactile".toCharArray(), arrayOf(cert))
-        }
-
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-            init(keyStore, "tactile".toCharArray())
-        }
-
-        val trustAllManager = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        }
-
-        val sslContext = SSLContext.getInstance("TLS").apply {
-            init(kmf.keyManagers, arrayOf<TrustManager>(trustAllManager), SecureRandom())
-        }
-
-        return Pair(sslContext, cert)
     }
 
     private fun generateSelfSignedCertificate(keyPair: KeyPair): X509Certificate {

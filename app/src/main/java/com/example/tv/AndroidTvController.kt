@@ -14,18 +14,25 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.math.BigInteger
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 
 class AndroidTvController(
@@ -57,8 +64,15 @@ class AndroidTvController(
     private var serverCert: X509Certificate? = null
     private var sslContext: SSLContext? = null
 
+    @Volatile
+    private var isDisposed = false
+
     override suspend fun connect() {
-        if (_connectionState.value is ConnectionState.Connecting || _connectionState.value is ConnectionState.Connected) {
+        if (isDisposed) return
+        if (_connectionState.value is ConnectionState.Connecting ||
+            _connectionState.value is ConnectionState.Connected ||
+            _connectionState.value is ConnectionState.PairingRequired
+        ) {
             return
         }
         if (com.example.discovery.NetworkUtils.isSelfIp(device.ip)) {
@@ -68,15 +82,39 @@ class AndroidTvController(
         _connectionState.value = ConnectionState.Connecting
         try {
             val (sslCtx, cert) = AndroidTvCertificateHelper.getOrCreateSslContext(storage)
+            if (isDisposed) return
             this.sslContext = sslCtx
             this.clientCert = cert
 
             // Try connecting to command channel port 6466 first
             tryConnectCommandChannel(sslCtx)
         } catch (e: Exception) {
-            Log.w(TAG, "Command port connect error, initiating pairing: ${e.message}")
-            startPairing()
+            if (isDisposed) return
+            if (isUnreachableException(e)) {
+                Log.w(TAG, "Android TV unreachable (${e.message}), waiting for reconnect")
+                _connectionState.value = ConnectionState.Disconnected
+            } else {
+                Log.w(TAG, "Command port connect error (${e.javaClass.simpleName}: ${e.message}), initiating pairing")
+                startPairing()
+            }
         }
+    }
+
+    private fun isUnreachableException(e: Exception): Boolean {
+        if (e is SocketTimeoutException || e is NoRouteToHostException || e is UnknownHostException) {
+            return true
+        }
+        if (e is SocketException && e !is SSLException) {
+            val msg = e.message ?: ""
+            if (msg.contains("ENETUNREACH", ignoreCase = true) ||
+                msg.contains("EHOSTUNREACH", ignoreCase = true) ||
+                msg.contains("Network is unreachable", ignoreCase = true) ||
+                msg.contains("No route to host", ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun tryConnectCommandChannel(sslCtx: SSLContext) {
@@ -90,8 +128,11 @@ class AndroidTvController(
         val socket = sslCtx.socketFactory.createSocket() as SSLSocket
         socket.tcpNoDelay = true
         socket.keepAlive = true
-        socket.connect(InetSocketAddress(device.ip, 6466), 4000)
+        socket.connect(InetSocketAddress(device.ip, 6466), 2500)
+        socket.soTimeout = 4000
         socket.startHandshake()
+        // Android TV sends remote_ping_request every ~5s; 12s timeout catches silent Wi-Fi drops quickly
+        socket.soTimeout = 12000
 
         commandSocket = socket
         commandOut = socket.outputStream
@@ -114,17 +155,22 @@ class AndroidTvController(
         readJob = scope.launch {
             val input = commandIn ?: return@launch
             val out = commandOut ?: return@launch
+            val socketRef = commandSocket
             try {
-                while (isActive) {
+                while (isActive && !isDisposed) {
                     val frame = ProtobufWire.readFramedMessage(input)
                     handleCommandFrame(frame, out)
                 }
             } catch (e: Exception) {
-                if (isActive) {
+                if (isActive && !isDisposed && socketRef === commandSocket) {
                     Log.w(TAG, "Command stream closed: ${e.message}")
                     _connectionState.value = ConnectionState.Disconnected
                     _keyboardSession.value = KeyboardSession(isActive = false)
                 }
+            } finally {
+                try {
+                    socketRef?.close()
+                } catch (_: Exception) {}
             }
         }
     }
@@ -632,13 +678,19 @@ class AndroidTvController(
     }
 
     override fun disconnect() {
+        isDisposed = true
         readJob?.cancel()
         try {
             commandSocket?.close()
             pairingSocket?.close()
         } catch (_: Exception) {}
         commandSocket = null
+        commandOut = null
+        commandIn = null
         pairingSocket = null
+        pairingOut = null
+        pairingIn = null
+        scope.cancel()
         _connectionState.value = ConnectionState.Disconnected
         _keyboardSession.value = KeyboardSession(isActive = false)
     }

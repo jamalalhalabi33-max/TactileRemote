@@ -175,18 +175,28 @@ fun DevicesSheet(
             val isIpv4 = !candidate.ip.contains(":")
             val candNorm = norm(candidate.name)
 
-            val existingByIpIndex = result.indexOfFirst { it.ip.equals(candidate.ip, ignoreCase = true) }
-            if (existingByIpIndex != -1) {
-                val existing = result[existingByIpIndex]
-                if (existing.customName == null &&
+            val existingByUuidOrIpIndex = result.indexOfFirst { existing ->
+                (!existing.uuid.isNullOrBlank() && !candidate.uuid.isNullOrBlank() &&
+                        existing.uuid.equals(candidate.uuid, ignoreCase = true)) ||
+                    existing.ip.equals(candidate.ip, ignoreCase = true)
+            }
+            if (existingByUuidOrIpIndex != -1) {
+                val existing = result[existingByUuidOrIpIndex]
+                val mergedName = when {
+                    existing.customName != null -> existing.customName
+                    candidate.customName != null -> candidate.customName
                     (existing.name == "Android TV" || existing.name == "LG webOS TV") &&
-                    candidate.name != "Android TV" && candidate.name != "LG webOS TV"
-                ) {
-                    result[existingByIpIndex] = existing.copy(name = candidate.name)
+                        candidate.name != "Android TV" && candidate.name != "LG webOS TV" -> candidate.name
+                    else -> existing.name
                 }
-                if (existing.customName == null && candidate.customName != null) {
-                    result[existingByIpIndex] = existing.copy(name = candidate.name, customName = candidate.customName)
-                }
+                result[existingByUuidOrIpIndex] = existing.copy(
+                    ip = if (isIpv4) candidate.ip else existing.ip,
+                    name = mergedName,
+                    clientKey = existing.clientKey ?: candidate.clientKey,
+                    customName = existing.customName ?: candidate.customName,
+                    uuid = existing.uuid ?: candidate.uuid,
+                    port = if (existing.port == 3000 || existing.port == 3001) existing.port else candidate.port
+                )
                 continue
             }
 
@@ -203,7 +213,12 @@ fun DevicesSheet(
                 val existing = result[existingByNameIndex]
                 val existingIsIpv4 = !existing.ip.contains(":")
                 if (!existingIsIpv4 && isIpv4) {
-                    result[existingByNameIndex] = candidate
+                    result[existingByNameIndex] = candidate.copy(
+                        clientKey = existing.clientKey ?: candidate.clientKey,
+                        customName = existing.customName ?: candidate.customName,
+                        uuid = existing.uuid ?: candidate.uuid,
+                        port = if (existing.port == 3000 || existing.port == 3001) existing.port else candidate.port
+                    )
                 }
             } else {
                 result.add(candidate)

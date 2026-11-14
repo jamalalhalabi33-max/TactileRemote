@@ -24,7 +24,8 @@ data class TvDevice(
     val brand: TvBrand,
     val port: Int = if (brand == TvBrand.LG_WEBOS) 3001 else 6466,
     val clientKey: String? = null,
-    val customName: String? = null
+    val customName: String? = null,
+    val uuid: String? = null
 )
 
 sealed interface ConnectionState {

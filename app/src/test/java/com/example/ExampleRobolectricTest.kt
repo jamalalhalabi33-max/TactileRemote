@@ -60,4 +60,64 @@ class ExampleRobolectricTest {
         org.junit.Assert.assertTrue(is401("""{"type":"response","payload":{"error":"401 insufficient permissions"}}"""))
         org.junit.Assert.assertFalse(is401("""{"type":"response","payload":{"pairingType":"PROMPT"}}"""))
     }
+
+    @Test
+    fun `lg webOS clientKey and port persist across switching to Android TV and back`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = com.example.storage.TvStorage(context)
+
+        val lgTv = com.example.model.TvDevice(
+            id = "lg_192.168.1.50",
+            name = "Living Room LG",
+            ip = "192.168.1.50",
+            brand = com.example.model.TvBrand.LG_WEBOS,
+            port = 3001,
+            uuid = "11111111-2222-3333-4444-555555555555"
+        )
+        storage.saveDevice(lgTv)
+        storage.saveClientKey(lgTv, "permanent_lg_key_abc123")
+        storage.saveResolvedPort(lgTv, 3000)
+
+        // Switch to Android TV
+        val atv = com.example.model.TvDevice(
+            id = "atv_192.168.1.60",
+            name = "Google TV",
+            ip = "192.168.1.60",
+            brand = com.example.model.TvBrand.ANDROID_TV,
+            port = 6466
+        )
+        storage.saveDevice(atv)
+
+        // Switch back to LG webOS from a fresh SSDP discovery (clientKey = null, default port = 3001)
+        val rediscoveredLgSameIp = com.example.model.TvDevice(
+            id = "lg_192.168.1.50",
+            name = "[LG] webOS TV",
+            ip = "192.168.1.50",
+            brand = com.example.model.TvBrand.LG_WEBOS,
+            port = 3001,
+            clientKey = null,
+            uuid = "11111111-2222-3333-4444-555555555555"
+        )
+        val resolvedSameIp = storage.resolveDevice(rediscoveredLgSameIp)
+        assertEquals("permanent_lg_key_abc123", resolvedSameIp.clientKey)
+        assertEquals(3000, resolvedSameIp.port)
+
+        // Even if DHCP changed the LG TV's IP, uuid keeps clientKey and port intact
+        val rediscoveredLgNewIp = com.example.model.TvDevice(
+            id = "lg_192.168.1.99",
+            name = "[LG] webOS TV",
+            ip = "192.168.1.99",
+            brand = com.example.model.TvBrand.LG_WEBOS,
+            port = 3001,
+            clientKey = null,
+            uuid = "11111111-2222-3333-4444-555555555555"
+        )
+        val resolvedNewIp = storage.resolveDevice(rediscoveredLgNewIp)
+        assertEquals("permanent_lg_key_abc123", resolvedNewIp.clientKey)
+        assertEquals(3000, resolvedNewIp.port)
+
+        // Clean up
+        storage.removeDevice("lg_192.168.1.50")
+        storage.removeDevice("atv_192.168.1.60")
+    }
 }

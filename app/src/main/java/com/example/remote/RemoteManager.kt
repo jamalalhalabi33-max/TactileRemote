@@ -1,6 +1,10 @@
 package com.example.remote
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.util.Log
 import com.example.model.ConnectionState
 import com.example.model.Key
@@ -40,31 +44,32 @@ class RemoteManager(
     private val _keyboardSession = MutableStateFlow(KeyboardSession())
     val keyboardSession: StateFlow<KeyboardSession> = _keyboardSession.asStateFlow()
 
+    @Volatile
     private var activeController: TvController? = null
+    private var selectJob: Job? = null
     private var controllerStateJob: Job? = null
     private var keyboardJob: Job? = null
     private var autoReconnectJob: Job? = null
 
+    @Volatile
+    private var isManuallyDisconnected = false
+
     // Dedicated key queue on tap path
     private val keyChannel = Channel<Key>(
-        capacity = 16,
+        capacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
-    // Offline buffer: max 3 events, TTL 1.5 seconds (1500 ms)
+    // Offline buffer: max 5 events, TTL 2.0 seconds (2000 ms)
     private data class OfflineKey(val key: Key, val timestamp: Long)
-    private val offlineQueue = ArrayDeque<OfflineKey>(3)
+    private val offlineQueue = ArrayDeque<OfflineKey>(5)
     private val offlineLock = Any()
 
-    @Volatile
-    private var savedDevicesCache: List<TvDevice> = emptyList()
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
-        scope.launch(Dispatchers.IO) {
-            storage.savedDevicesFlow.collect { list ->
-                savedDevicesCache = list
-            }
-        }
+        registerNetworkCallback()
 
         scope.launch(Dispatchers.IO) {
             for (key in keyChannel) {
@@ -76,6 +81,46 @@ class RemoteManager(
             val lastDevice = storage.getLastUsedDevice()
             if (lastDevice != null) {
                 selectDevice(lastDevice)
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            connectivityManager = cm
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    Log.d(TAG, "Wi-Fi available, triggering immediate reconnect check")
+                    reconnectImmediatelyIfNeeded()
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
+                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    ) {
+                        reconnectImmediatelyIfNeeded()
+                    }
+                }
+            }
+            networkCallback = callback
+            cm.registerNetworkCallback(request, callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register network callback: ${e.message}")
+        }
+    }
+
+    private fun reconnectImmediatelyIfNeeded() {
+        if (isManuallyDisconnected || _currentDevice.value == null) return
+        val state = _connectionState.value
+        if (state is ConnectionState.Disconnected || state is ConnectionState.Error) {
+            autoReconnectJob?.cancel()
+            scope.launch {
+                activeController?.connect()
             }
         }
     }
@@ -132,81 +177,106 @@ class RemoteManager(
         } else {
             synchronized(offlineLock) {
                 val now = System.currentTimeMillis()
-                if (offlineQueue.size >= 3) {
+                if (offlineQueue.size >= 5) {
                     offlineQueue.pollFirst()
                 }
                 offlineQueue.offerLast(OfflineKey(key, now))
+            }
+            if (controller != null && (state is ConnectionState.Disconnected || state is ConnectionState.Error)) {
+                reconnectImmediatelyIfNeeded()
             }
         }
     }
 
     fun selectDevice(device: TvDevice) {
-        if (_currentDevice.value?.id == device.id && activeController != null) {
+        val current = _currentDevice.value
+        if (current != null &&
+            (current.id == device.id || (current.brand == device.brand && current.ip == device.ip)) &&
+            activeController != null &&
+            !isManuallyDisconnected
+        ) {
+            val state = _connectionState.value
+            if (state is ConnectionState.Disconnected || state is ConnectionState.Error) {
+                scope.launch { activeController?.connect() }
+            }
             return
         }
-        activeController?.disconnect()
+
+        isManuallyDisconnected = false
+        selectJob?.cancel()
+        autoReconnectJob?.cancel()
         controllerStateJob?.cancel()
         keyboardJob?.cancel()
-        autoReconnectJob?.cancel()
+        activeController?.disconnect()
+        activeController = null
         _keyboardSession.value = KeyboardSession(isActive = false)
+        _connectionState.value = ConnectionState.Connecting
+        _currentDevice.value = device
 
-        val saved = savedDevicesCache.firstOrNull { it.id == device.id || it.ip == device.ip }
-        val effectiveDevice = if (saved != null) {
-            device.copy(
-                name = saved.customName ?: saved.name.ifEmpty { device.name },
-                clientKey = device.clientKey ?: saved.clientKey,
-                customName = saved.customName ?: device.customName
-            )
-        } else {
-            device
-        }
-
-        _currentDevice.value = effectiveDevice
-        scope.launch {
+        selectJob = scope.launch {
+            val effectiveDevice = storage.resolveDevice(device)
+            _currentDevice.value = effectiveDevice
             storage.saveDevice(effectiveDevice)
-        }
 
-        val controller: TvController = when (effectiveDevice.brand) {
-            TvBrand.LG_WEBOS -> LgWebOsController(
-                device = effectiveDevice,
-                onClientKeyUpdated = { newKey ->
-                    scope.launch {
-                        val keyOrNull = if (newKey.isEmpty()) null else newKey
-                        _currentDevice.value = _currentDevice.value?.copy(clientKey = keyOrNull)
-                        storage.updateClientKey(effectiveDevice.id, keyOrNull)
+            val controller: TvController = when (effectiveDevice.brand) {
+                TvBrand.LG_WEBOS -> LgWebOsController(
+                    device = effectiveDevice,
+                    onClientKeyUpdated = { newKey ->
+                        scope.launch {
+                            val keyOrNull = if (newKey.isEmpty()) null else newKey
+                            val latestDevice = _currentDevice.value ?: effectiveDevice
+                            _currentDevice.value = latestDevice.copy(clientKey = keyOrNull)
+                            storage.saveClientKey(latestDevice, keyOrNull)
+                        }
+                    },
+                    onPortResolved = { port ->
+                        scope.launch {
+                            val latestDevice = _currentDevice.value ?: effectiveDevice
+                            if (latestDevice.port != port) {
+                                _currentDevice.value = latestDevice.copy(port = port)
+                            }
+                            storage.saveResolvedPort(latestDevice, port)
+                        }
+                    }
+                )
+                TvBrand.ANDROID_TV -> AndroidTvController(
+                    device = effectiveDevice,
+                    storage = storage
+                )
+            }
+            activeController = controller
+
+            controllerStateJob = scope.launch {
+                controller.connectionState.collect { state ->
+                    val prev = _connectionState.value
+                    _connectionState.value = state
+                    when (state) {
+                        is ConnectionState.Connected -> {
+                            autoReconnectJob?.cancel()
+                            if (prev !is ConnectionState.Connected) {
+                                flushOfflineQueue()
+                            }
+                        }
+                        is ConnectionState.Disconnected, is ConnectionState.Error -> {
+                            _keyboardSession.value = KeyboardSession(isActive = false)
+                            if (!isManuallyDisconnected) {
+                                startAutoReconnect()
+                            }
+                        }
+                        is ConnectionState.PairingRequired -> {
+                            autoReconnectJob?.cancel()
+                        }
+                        is ConnectionState.Connecting -> {}
                     }
                 }
-            )
-            TvBrand.ANDROID_TV -> AndroidTvController(
-                device = effectiveDevice,
-                storage = storage
-            )
-        }
-        activeController = controller
+            }
 
-        controllerStateJob = scope.launch {
-            controller.connectionState.collect { state ->
-                val prev = _connectionState.value
-                _connectionState.value = state
-                if (state is ConnectionState.Connected) {
-                    autoReconnectJob?.cancel()
-                    if (prev !is ConnectionState.Connected) {
-                        flushOfflineQueue()
-                    }
-                } else if (state is ConnectionState.Disconnected) {
-                    _keyboardSession.value = KeyboardSession(isActive = false)
-                    startAutoReconnect()
+            keyboardJob = scope.launch {
+                controller.keyboardSession.collect { session ->
+                    _keyboardSession.value = session
                 }
             }
-        }
 
-        keyboardJob = scope.launch {
-            controller.keyboardSession.collect { session ->
-                _keyboardSession.value = session
-            }
-        }
-
-        scope.launch {
             controller.connect()
         }
     }
@@ -217,7 +287,7 @@ class RemoteManager(
             val now = System.currentTimeMillis()
             while (offlineQueue.isNotEmpty()) {
                 val item = offlineQueue.pollFirst() ?: break
-                if (now - item.timestamp <= 1500L) {
+                if (now - item.timestamp <= 2000L) {
                     toSend.add(item.key)
                 }
             }
@@ -228,16 +298,23 @@ class RemoteManager(
     }
 
     private fun startAutoReconnect() {
-        if (_currentDevice.value == null) return
-        autoReconnectJob?.cancel()
+        if (isManuallyDisconnected || _currentDevice.value == null) return
+        if (autoReconnectJob?.isActive == true) return
         autoReconnectJob = scope.launch {
-            var backoffMs = 250L
+            var backoffMs = 150L
             val maxBackoff = 4000L
-            while (isActive && _connectionState.value is ConnectionState.Disconnected) {
+            while (isActive && !isManuallyDisconnected) {
+                val state = _connectionState.value
+                if (state is ConnectionState.Connected || state is ConnectionState.PairingRequired) {
+                    break
+                }
                 delay(backoffMs)
-                if (!isActive) break
-                Log.d(TAG, "Attempting auto-reconnect with backoff $backoffMs ms")
-                activeController?.connect()
+                if (!isActive || isManuallyDisconnected) break
+                val currentState = _connectionState.value
+                if (currentState is ConnectionState.Disconnected || currentState is ConnectionState.Error) {
+                    Log.d(TAG, "Attempting auto-reconnect with backoff $backoffMs ms")
+                    activeController?.connect()
+                }
                 backoffMs = (backoffMs * 2).coerceAtMost(maxBackoff)
             }
         }
@@ -248,8 +325,10 @@ class RemoteManager(
     }
 
     fun onResume() {
+        if (isManuallyDisconnected) return
         val state = _connectionState.value
         if (state is ConnectionState.Disconnected || state is ConnectionState.Error) {
+            autoReconnectJob?.cancel()
             activeController?.let {
                 scope.launch { it.connect() }
             }
@@ -257,6 +336,8 @@ class RemoteManager(
     }
 
     fun disconnect() {
+        isManuallyDisconnected = true
+        selectJob?.cancel()
         autoReconnectJob?.cancel()
         controllerStateJob?.cancel()
         keyboardJob?.cancel()
@@ -264,6 +345,14 @@ class RemoteManager(
         activeController = null
         _connectionState.value = ConnectionState.Disconnected
         _keyboardSession.value = KeyboardSession(isActive = false)
+    }
+
+    fun shutdown() {
+        disconnect()
+        try {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        networkCallback = null
     }
 
     companion object {

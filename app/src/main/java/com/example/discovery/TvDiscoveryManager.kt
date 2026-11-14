@@ -10,7 +10,9 @@ import com.example.model.TvDevice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -240,6 +242,7 @@ class TvDiscoveryManager(private val context: Context) {
                     if (isLg) {
                         var tvName = "LG webOS TV"
                         var locationUrl: String? = null
+                        var ssdpUuid: String? = null
                         val lines = response.lines()
                         for (line in lines) {
                             val trimmed = line.trim()
@@ -248,6 +251,14 @@ class TvDiscoveryManager(private val context: Context) {
                                 if (name.isNotEmpty()) tvName = decodeDeviceName(name)
                             } else if (trimmed.startsWith("LOCATION:", ignoreCase = true)) {
                                 locationUrl = trimmed.substringAfter(":").trim()
+                            } else if (trimmed.startsWith("USN:", ignoreCase = true)) {
+                                val usnValue = trimmed.substringAfter(":").trim()
+                                if (usnValue.startsWith("uuid:", ignoreCase = true)) {
+                                    ssdpUuid = usnValue.substringAfter("uuid:", "")
+                                        .substringBefore("::")
+                                        .trim()
+                                        .takeIf { it.isNotEmpty() }
+                                }
                             }
                         }
 
@@ -257,7 +268,8 @@ class TvDiscoveryManager(private val context: Context) {
                                 name = decodeDeviceName(tvName),
                                 ip = ip,
                                 brand = TvBrand.LG_WEBOS,
-                                port = 3001
+                                port = 3001,
+                                uuid = ssdpUuid
                             )
                         )
 
@@ -271,7 +283,8 @@ class TvDiscoveryManager(private val context: Context) {
                                             name = decodeDeviceName(resolvedName),
                                             ip = ip,
                                             brand = TvBrand.LG_WEBOS,
-                                            port = 3001
+                                            port = 3001,
+                                            uuid = ssdpUuid
                                         )
                                     )
                                 }
@@ -475,7 +488,12 @@ class TvDiscoveryManager(private val context: Context) {
                 } else {
                     existingByIp.name
                 }
-                seenDevices[existingByIp.id] = cleanDevice.copy(id = existingByIp.id, name = betterName)
+                val mergedUuid = cleanDevice.uuid ?: existingByIp.uuid
+                seenDevices[existingByIp.id] = cleanDevice.copy(
+                    id = existingByIp.id,
+                    name = betterName,
+                    uuid = mergedUuid
+                )
                 _discoveredDevices.value = seenDevices.values.toList()
                 return
             }
@@ -520,43 +538,40 @@ class TvDiscoveryManager(private val context: Context) {
         clean = clean.substringBefore(":").substringBefore("/").trim()
         if (clean.isEmpty()) return@withContext null
 
-        if (probePort(clean, 6466, 1500)) {
-            val dev = TvDevice(
-                id = "atv_$clean",
-                name = "Android TV",
-                ip = clean,
-                brand = TvBrand.ANDROID_TV,
-                port = 6466
-            )
-            emitDevice(dev)
-            return@withContext dev
-        }
+        coroutineScope {
+            val atvDeferred = async { probePort(clean, 6466, 1200) }
+            val lgTlsDeferred = async { probePort(clean, 3001, 1200) }
+            val lgWsDeferred = async { probePort(clean, 3000, 1200) }
 
-        if (probePort(clean, 3001, 1500)) {
-            val dev = TvDevice(
-                id = "lg_$clean",
-                name = "LG webOS TV",
-                ip = clean,
-                brand = TvBrand.LG_WEBOS,
-                port = 3001
-            )
-            emitDevice(dev)
-            return@withContext dev
+            val dev = when {
+                atvDeferred.await() -> TvDevice(
+                    id = "atv_$clean",
+                    name = "Android TV",
+                    ip = clean,
+                    brand = TvBrand.ANDROID_TV,
+                    port = 6466
+                )
+                lgTlsDeferred.await() -> TvDevice(
+                    id = "lg_$clean",
+                    name = "LG webOS TV",
+                    ip = clean,
+                    brand = TvBrand.LG_WEBOS,
+                    port = 3001
+                )
+                lgWsDeferred.await() -> TvDevice(
+                    id = "lg_$clean",
+                    name = "LG webOS TV",
+                    ip = clean,
+                    brand = TvBrand.LG_WEBOS,
+                    port = 3000
+                )
+                else -> null
+            }
+            if (dev != null) {
+                emitDevice(dev)
+            }
+            dev
         }
-
-        if (probePort(clean, 3000, 1500)) {
-            val dev = TvDevice(
-                id = "lg_$clean",
-                name = "LG webOS TV",
-                ip = clean,
-                brand = TvBrand.LG_WEBOS,
-                port = 3000
-            )
-            emitDevice(dev)
-            return@withContext dev
-        }
-
-        null
     }
 
     private fun probePort(ip: String, port: Int, timeoutMs: Int): Boolean {

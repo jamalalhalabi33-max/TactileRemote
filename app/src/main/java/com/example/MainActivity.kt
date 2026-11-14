@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
             discoveryManager.stopScanning()
         }
         if (::remoteManager.isInitialized) {
-            remoteManager.disconnect()
+            remoteManager.shutdown()
         }
     }
 }

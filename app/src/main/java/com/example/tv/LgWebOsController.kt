@@ -8,29 +8,40 @@ import com.example.model.TvBrand
 import com.example.model.TvDevice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 class LgWebOsController(
     private val device: TvDevice,
-    private val onClientKeyUpdated: (String) -> Unit
+    private val onClientKeyUpdated: (String) -> Unit,
+    private val onPortResolved: (Int) -> Unit = {}
 ) : TvController {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -42,82 +53,79 @@ class LgWebOsController(
     override val keyboardSession: StateFlow<KeyboardSession> = _keyboardSession.asStateFlow()
 
     private val requestId = AtomicInteger(1)
-    private var commandSocket: WebSocket? = null
-    private var pointerSocket: WebSocket? = null
+
+    @Volatile
+    private var isDisposed = false
+
+    @Volatile
+    private var isRegistered = false
+
+    @Volatile
+    private var activeCommandSocket: WebSocket? = null
+
+    @Volatile
+    private var activePointerSocket: WebSocket? = null
+
+    @Volatile
     private var pointerSocketPath: String? = null
-    private var currentClientKey: String? = device.clientKey
+
+    @Volatile
+    private var currentClientKey: String? = device.clientKey?.takeIf { it.isNotBlank() }
+
+    @Volatile
+    private var preferredPort: Int = if (device.port == 3000) 3000 else 3001
+
+    @Volatile
     private var isMuted = false
 
-    private val httpClient: OkHttpClient by lazy {
-        val trustManager = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        }
-        val sslContext = SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
-        }
-        OkHttpClient.Builder()
-            .sslSocketFactory(sslContext.socketFactory, trustManager)
-            .hostnameVerifier { _, _ -> true }
-            .pingInterval(5, TimeUnit.SECONDS)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .build()
-    }
+    @Volatile
+    private var lastPointerRequestAtMs = 0L
+
+    private var reconnectJob: Job? = null
+
+    private data class PendingPointerFrame(val frame: String, val timestamp: Long)
+    private val pendingPointerFrames = ArrayDeque<PendingPointerFrame>(8)
+    private val pointerLock = Any()
 
     override suspend fun connect() {
         connect(force = false)
     }
 
     suspend fun connect(force: Boolean = false) {
-        if (!force && (_connectionState.value is ConnectionState.Connecting ||
-            _connectionState.value is ConnectionState.Connected ||
-            _connectionState.value is ConnectionState.PairingRequired)) {
+        if (isDisposed) return
+        val currentState = _connectionState.value
+        if (!force && (currentState is ConnectionState.Connecting ||
+                    currentState is ConnectionState.Connected ||
+                    currentState is ConnectionState.PairingRequired)
+        ) {
             return
         }
+
+        reconnectJob?.cancel()
+        isRegistered = false
         _connectionState.value = ConnectionState.Connecting
         cleanupSockets()
 
-        val isPort3000Preferred = device.port == 3000
-        val primaryUrl = if (isPort3000Preferred) "ws://${device.ip}:3000/" else "wss://${device.ip}:3001/"
-        val fallbackUrl = if (isPort3000Preferred) "wss://${device.ip}:3001/" else "ws://${device.ip}:3000/"
-
-        val request = Request.Builder().url(primaryUrl).build()
-        commandSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (currentClientKey.isNullOrEmpty()) {
-                    _connectionState.value = ConnectionState.PairingRequired(
-                        prompt = "Accept prompt on your TV screen",
-                        brand = TvBrand.LG_WEBOS
-                    )
-                }
-                sendRegistration(webSocket)
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleCommandMessage(webSocket, text)
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "Primary connection failed: ${t.message}. Trying fallback $fallbackUrl.")
-                tryFallbackUrl(fallbackUrl)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (_connectionState.value !is ConnectionState.PairingRequired) {
-                    _connectionState.value = ConnectionState.Disconnected
-                    _keyboardSession.value = KeyboardSession(isActive = false)
-                }
-            }
-        })
+        val primaryPort = preferredPort
+        val fallbackPort = if (primaryPort == 3000) 3001 else 3000
+        openCommandSocket(port = primaryPort, fallbackPort = fallbackPort)
     }
 
-    private fun tryFallbackUrl(fallbackUrl: String) {
-        cleanupSockets()
-        val fallbackRequest = Request.Builder().url(fallbackUrl).build()
-        commandSocket = httpClient.newWebSocket(fallbackRequest, object : WebSocketListener() {
+    private fun urlForPort(port: Int): String =
+        if (port == 3000) "ws://${device.ip}:3000/" else "wss://${device.ip}:3001/"
+
+    private fun openCommandSocket(port: Int, fallbackPort: Int?) {
+        if (isDisposed) return
+        val url = urlForPort(port)
+        val request = Request.Builder().url(url).build()
+        lateinit var createdSocket: WebSocket
+        createdSocket = sharedHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (isDisposed || webSocket !== activeCommandSocket) {
+                    webSocket.close(1000, "Stale")
+                    return
+                }
+                preferredPort = port
                 if (currentClientKey.isNullOrEmpty()) {
                     _connectionState.value = ConnectionState.PairingRequired(
                         prompt = "Accept prompt on your TV screen",
@@ -128,87 +136,116 @@ class LgWebOsController(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleCommandMessage(webSocket, text)
+                if (isDisposed || webSocket !== activeCommandSocket) return
+                handleCommandMessage(webSocket, text, port)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (_connectionState.value !is ConnectionState.PairingRequired) {
-                    _connectionState.value = ConnectionState.Error("Could not connect to LG TV: ${t.message ?: "Unreachable"}")
-                    _keyboardSession.value = KeyboardSession(isActive = false)
+                if (isDisposed || webSocket !== activeCommandSocket) return
+                Log.w(TAG, "Command socket failure on port $port (registered=$isRegistered): ${t.message}")
+
+                if (!isRegistered && fallbackPort != null) {
+                    cleanupSockets()
+                    openCommandSocket(port = fallbackPort, fallbackPort = null)
+                    return
                 }
+
+                cleanupSockets()
+                _keyboardSession.value = KeyboardSession(isActive = false)
+                _connectionState.value = if (isRegistered) {
+                    // Was connected, dropped out of reach -> Disconnected for fast auto-reconnect
+                    ConnectionState.Disconnected
+                } else {
+                    ConnectionState.Error("Could not connect to LG TV: ${t.message ?: "Unreachable"}")
+                }
+                isRegistered = false
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (_connectionState.value !is ConnectionState.PairingRequired) {
-                    _connectionState.value = ConnectionState.Disconnected
-                    _keyboardSession.value = KeyboardSession(isActive = false)
-                }
+                if (isDisposed || webSocket !== activeCommandSocket) return
+                Log.d(TAG, "Command socket closed on port $port: $code $reason")
+                cleanupSockets()
+                isRegistered = false
+                _keyboardSession.value = KeyboardSession(isActive = false)
+                _connectionState.value = ConnectionState.Disconnected
             }
         })
+        activeCommandSocket = createdSocket
     }
 
     private fun cleanupSockets() {
+        val cmd = activeCommandSocket
+        activeCommandSocket = null
         try {
-            commandSocket?.cancel()
-            commandSocket?.close(1000, "Reset")
+            cmd?.cancel()
+            cmd?.close(1000, "Reset")
         } catch (_: Exception) {}
-        commandSocket = null
+
+        val ptr = activePointerSocket
+        activePointerSocket = null
         try {
-            pointerSocket?.cancel()
-            pointerSocket?.close(1000, "Reset")
+            ptr?.cancel()
+            ptr?.close(1000, "Reset")
         } catch (_: Exception) {}
-        pointerSocket = null
+
+        pointerSocketPath = null
+        synchronized(pointerLock) {
+            pendingPointerFrames.clear()
+        }
     }
 
     private fun sendRegistration(webSocket: WebSocket) {
+        val key = currentClientKey?.takeIf { it.isNotBlank() }
         val regMsg = JSONObject().apply {
             put("type", "register")
             put("id", "register_0")
             val payload = JSONObject().apply {
                 put("forcePairing", false)
                 put("pairingType", "PROMPT")
-                if (!currentClientKey.isNullOrEmpty()) {
-                    put("client-key", currentClientKey)
+                if (key != null) {
+                    put("client-key", key)
                 }
-                val permissions = org.json.JSONArray(listOf(
-                    "APP_TO_APP",
-                    "CLOSE",
-                    "CONTROL_AUDIO",
-                    "CONTROL_DISPLAY",
-                    "CONTROL_INPUT_JOYSTICK",
-                    "CONTROL_INPUT_MEDIA_PLAYBACK",
-                    "CONTROL_INPUT_MEDIA_RECORDING",
-                    "CONTROL_INPUT_TEXT",
-                    "CONTROL_INPUT_TV",
-                    "CONTROL_MOUSE_AND_KEYBOARD",
-                    "CONTROL_POWER",
-                    "CONTROL_TV_SCREEN",
-                    "LAUNCH",
-                    "LAUNCH_WEBAPP",
-                    "READ_APP_STATUS",
-                    "READ_COUNTRY_INFO",
-                    "READ_CURRENT_CHANNEL",
-                    "READ_INPUT_DEVICE_LIST",
-                    "READ_INSTALLED_APPS",
-                    "READ_LGE_SDX",
-                    "READ_LGE_TV_INPUT_EVENTS",
-                    "READ_NETWORK_STATE",
-                    "READ_NOTIFICATIONS",
-                    "READ_POWER_STATE",
-                    "READ_RUNNING_APPS",
-                    "READ_SETTINGS",
-                    "READ_TV_CHANNEL_LIST",
-                    "READ_TV_CURRENT_TIME",
-                    "READ_UPDATE_INFO",
-                    "SEARCH",
-                    "TEST_OPEN",
-                    "TEST_PROTECTED",
-                    "TEST_SECURE",
-                    "UPDATE_FROM_REMOTE_APP",
-                    "WRITE_NOTIFICATION_ALERT",
-                    "WRITE_NOTIFICATION_TOAST",
-                    "WRITE_SETTINGS"
-                ))
+                val permissions = org.json.JSONArray(
+                    listOf(
+                        "APP_TO_APP",
+                        "CLOSE",
+                        "CONTROL_AUDIO",
+                        "CONTROL_DISPLAY",
+                        "CONTROL_INPUT_JOYSTICK",
+                        "CONTROL_INPUT_MEDIA_PLAYBACK",
+                        "CONTROL_INPUT_MEDIA_RECORDING",
+                        "CONTROL_INPUT_TEXT",
+                        "CONTROL_INPUT_TV",
+                        "CONTROL_MOUSE_AND_KEYBOARD",
+                        "CONTROL_POWER",
+                        "CONTROL_TV_SCREEN",
+                        "LAUNCH",
+                        "LAUNCH_WEBAPP",
+                        "READ_APP_STATUS",
+                        "READ_COUNTRY_INFO",
+                        "READ_CURRENT_CHANNEL",
+                        "READ_INPUT_DEVICE_LIST",
+                        "READ_INSTALLED_APPS",
+                        "READ_LGE_SDX",
+                        "READ_LGE_TV_INPUT_EVENTS",
+                        "READ_NETWORK_STATE",
+                        "READ_NOTIFICATIONS",
+                        "READ_POWER_STATE",
+                        "READ_RUNNING_APPS",
+                        "READ_SETTINGS",
+                        "READ_TV_CHANNEL_LIST",
+                        "READ_TV_CURRENT_TIME",
+                        "READ_UPDATE_INFO",
+                        "SEARCH",
+                        "TEST_OPEN",
+                        "TEST_PROTECTED",
+                        "TEST_SECURE",
+                        "UPDATE_FROM_REMOTE_APP",
+                        "WRITE_NOTIFICATION_ALERT",
+                        "WRITE_NOTIFICATION_TOAST",
+                        "WRITE_SETTINGS"
+                    )
+                )
                 val manifest = JSONObject().apply {
                     put("manifestVersion", 1)
                     put("appVersion", "1.1")
@@ -249,35 +286,34 @@ class LgWebOsController(
                 matches409(payloadErrorText) || errorCode == 409 || payloadErrorCode == 409
     }
 
-    private fun handle401Error(webSocket: WebSocket) {
-        Log.w(TAG, "401 insufficient permissions - resetting client-key and reconnecting fresh")
+    private fun handleRegistrationRejected(webSocket: WebSocket, reason: String) {
+        if (isDisposed || webSocket !== activeCommandSocket) return
+        Log.w(TAG, "Registration key rejected ($reason) - clearing client-key and re-pairing")
         currentClientKey = null
         onClientKeyUpdated("")
+        isRegistered = false
         _connectionState.value = ConnectionState.PairingRequired(
             prompt = "Accept prompt on your TV screen",
             brand = TvBrand.LG_WEBOS
         )
-        try {
-            webSocket.close(1000, "Reset 401 key")
-        } catch (_: Exception) {}
-        scope.launch {
-            delay(400)
-            connect(force = true)
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(300)
+            if (!isDisposed) {
+                connect(force = true)
+            }
         }
     }
 
-    private fun handleCommandMessage(webSocket: WebSocket, text: String) {
+    private fun handleCommandMessage(webSocket: WebSocket, text: String, port: Int) {
         try {
             val json = JSONObject(text)
             val type = json.optString("type")
             val id = json.optString("id")
+            val isRegistrationMsg = id == "register_0" || (!isRegistered && id.isEmpty())
 
-            if (is401Error(json)) {
-                handle401Error(webSocket)
-                return
-            }
             if (is409Error(json)) {
-                Log.i(TAG, "409 register already in progress: TV pairing prompt is currently waiting on screen")
+                Log.i(TAG, "409 register already in progress: TV pairing prompt is waiting on screen")
                 _connectionState.value = ConnectionState.PairingRequired(
                     prompt = "Accept prompt on your TV screen",
                     brand = TvBrand.LG_WEBOS
@@ -285,23 +321,28 @@ class LgWebOsController(
                 return
             }
 
+            if (is401Error(json)) {
+                if (isRegistrationMsg) {
+                    handleRegistrationRejected(webSocket, "401 on $id")
+                } else {
+                    // Non-registration SSAP error (e.g. IME or restricted service) must NEVER wipe pairing key!
+                    Log.w(TAG, "Non-fatal 401 on request '$id'; preserving saved client-key")
+                }
+                return
+            }
+
             when (type) {
-                // In webOS SSAP protocol, push events from subscriptions arrive as type "event"!
                 "event", "response" -> {
                     val payload = json.optJSONObject("payload")
                     val responseKey = payload?.optString("client-key")?.takeIf { it.isNotEmpty() }
                         ?: json.optString("client-key").takeIf { it.isNotEmpty() }
                     if (!responseKey.isNullOrEmpty()) {
-                        currentClientKey = responseKey
-                        onClientKeyUpdated(responseKey)
-                        _connectionState.value = ConnectionState.Connected
-                        requestPointerSocket(webSocket)
-                        subscribeKeyboardIme(webSocket)
+                        onRegistrationSucceeded(webSocket, responseKey, port)
                         return
                     }
 
                     val pairingType = payload?.optString("pairingType")
-                    if (pairingType == "PROMPT") {
+                    if (pairingType == "PROMPT" && !isRegistered) {
                         _connectionState.value = ConnectionState.PairingRequired(
                             prompt = "Accept prompt on your TV screen",
                             brand = TvBrand.LG_WEBOS
@@ -316,7 +357,6 @@ class LgWebOsController(
                         }
                     }
 
-                    // Handle IME keyboard subscription events & responses
                     if (id == "sub_keyboard" || id.startsWith("sub_ime")) {
                         handleImePayload(payload)
                     }
@@ -325,36 +365,46 @@ class LgWebOsController(
                     val payload = json.optJSONObject("payload")
                     val key = payload?.optString("client-key")?.takeIf { it.isNotEmpty() }
                         ?: json.optString("client-key").takeIf { it.isNotEmpty() }
-                    if (!key.isNullOrEmpty()) {
-                        currentClientKey = key
-                        onClientKeyUpdated(key)
-                    }
-                    _connectionState.value = ConnectionState.Connected
-                    requestPointerSocket(webSocket)
-                    subscribeKeyboardIme(webSocket)
+                        ?: currentClientKey
+                    onRegistrationSucceeded(webSocket, key, port)
                 }
                 "error" -> {
                     val error = json.optString("error", "Unknown error")
-                    if (is409Error(json) || error.contains("409") || error.contains("already in progress", ignoreCase = true)) {
+                    if (is409Error(json)) {
                         _connectionState.value = ConnectionState.PairingRequired(
                             prompt = "Accept prompt on your TV screen",
                             brand = TvBrand.LG_WEBOS
                         )
-                    } else if (error.contains("403") || error.contains("cancelled", ignoreCase = true)) {
+                    } else if (isRegistrationMsg && (error.contains("403") || error.contains("cancelled", ignoreCase = true))) {
                         currentClientKey = null
                         onClientKeyUpdated("")
                         _connectionState.value = ConnectionState.PairingRequired(
                             prompt = "Pairing was rejected or expired. Please accept on your TV.",
                             brand = TvBrand.LG_WEBOS
                         )
-                    } else {
+                    } else if (isRegistrationMsg) {
                         _connectionState.value = ConnectionState.Error("TV Error: $error")
+                    } else {
+                        // Keep connection alive & preserve pairing key on non-registration command errors
+                        Log.w(TAG, "Non-fatal SSAP error for '$id': $error")
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error parsing webOS message", e)
         }
+    }
+
+    private fun onRegistrationSucceeded(webSocket: WebSocket, key: String?, port: Int) {
+        isRegistered = true
+        if (!key.isNullOrEmpty()) {
+            currentClientKey = key
+            onClientKeyUpdated(key)
+        }
+        onPortResolved(port)
+        _connectionState.value = ConnectionState.Connected
+        requestPointerSocket(webSocket, force = true)
+        subscribeKeyboardIme(webSocket)
     }
 
     private fun subscribeKeyboardIme(webSocket: WebSocket) {
@@ -389,7 +439,10 @@ class LgWebOsController(
         }
     }
 
-    private fun requestPointerSocket(webSocket: WebSocket) {
+    private fun requestPointerSocket(webSocket: WebSocket, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastPointerRequestAtMs < 250L) return
+        lastPointerRequestAtMs = now
         val req = JSONObject().apply {
             put("type", "request")
             put("id", "req_pointer")
@@ -399,142 +452,179 @@ class LgWebOsController(
     }
 
     private fun connectPointerSocket(socketPath: String) {
+        if (isDisposed) return
+        val old = activePointerSocket
+        activePointerSocket = null
         try {
-            pointerSocket?.close(1000, "Reconnect")
+            old?.close(1000, "Reconnect")
         } catch (_: Exception) {}
+
         val request = Request.Builder().url(socketPath).build()
-        pointerSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        lateinit var createdPtr: WebSocket
+        createdPtr = sharedHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (isDisposed || webSocket !== activePointerSocket) {
+                    webSocket.close(1000, "Stale")
+                    return
+                }
                 Log.d(TAG, "Pointer socket connected")
+                flushPendingPointerFrames(webSocket)
             }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (isDisposed || webSocket !== activePointerSocket) return
                 Log.w(TAG, "Pointer socket failure: ${t.message}")
+                activePointerSocket = null
+                if (isRegistered && _connectionState.value is ConnectionState.Connected) {
+                    scope.launch {
+                        delay(150)
+                        if (!isDisposed && isRegistered) {
+                            activeCommandSocket?.let { requestPointerSocket(it) }
+                        }
+                    }
+                }
             }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (isDisposed || webSocket !== activePointerSocket) return
                 Log.d(TAG, "Pointer socket closed: $reason")
+                activePointerSocket = null
+                if (isRegistered && _connectionState.value is ConnectionState.Connected) {
+                    scope.launch {
+                        delay(150)
+                        if (!isDisposed && isRegistered) {
+                            activeCommandSocket?.let { requestPointerSocket(it) }
+                        }
+                    }
+                }
             }
         })
+        activePointerSocket = createdPtr
+    }
+
+    private fun flushPendingPointerFrames(webSocket: WebSocket) {
+        val toSend = mutableListOf<String>()
+        val now = System.currentTimeMillis()
+        synchronized(pointerLock) {
+            while (pendingPointerFrames.isNotEmpty()) {
+                val item = pendingPointerFrames.pollFirst() ?: break
+                if (now - item.timestamp <= 1500L) {
+                    toSend.add(item.frame)
+                }
+            }
+        }
+        for (frame in toSend) {
+            webSocket.send(frame)
+        }
+    }
+
+    private fun dispatchPointerFrame(frame: String, queueIfUnavailable: Boolean) {
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
+        val ptr = activePointerSocket
+        if (ptr != null && ptr.send(frame)) {
+            return
+        }
+        if (queueIfUnavailable) {
+            synchronized(pointerLock) {
+                if (pendingPointerFrames.size >= 8) {
+                    pendingPointerFrames.pollFirst()
+                }
+                pendingPointerFrames.offerLast(PendingPointerFrame(frame, System.currentTimeMillis()))
+            }
+        }
+        val path = pointerSocketPath
+        if (path != null) {
+            connectPointerSocket(path)
+        } else {
+            activeCommandSocket?.let { requestPointerSocket(it) }
+        }
     }
 
     override fun send(key: Key) {
-        scope.launch {
-            if (_connectionState.value !is ConnectionState.Connected) {
-                Log.w(TAG, "Cannot send key before connection is registered")
-                return@launch
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) {
+            Log.w(TAG, "Cannot send key before connection is registered")
+            return
+        }
+        when (key) {
+            Key.UP, Key.DOWN, Key.LEFT, Key.RIGHT, Key.OK, Key.BACK -> {
+                val btnName = when (key) {
+                    Key.UP -> "UP"
+                    Key.DOWN -> "DOWN"
+                    Key.LEFT -> "LEFT"
+                    Key.RIGHT -> "RIGHT"
+                    Key.OK -> "ENTER"
+                    Key.BACK -> "BACK"
+                    else -> "ENTER"
+                }
+                val frame = "type:button\nname:$btnName\n\n"
+                dispatchPointerFrame(frame, queueIfUnavailable = true)
             }
-            when (key) {
-                Key.UP, Key.DOWN, Key.LEFT, Key.RIGHT, Key.OK, Key.BACK -> {
-                    val btnName = when (key) {
-                        Key.UP -> "UP"
-                        Key.DOWN -> "DOWN"
-                        Key.LEFT -> "LEFT"
-                        Key.RIGHT -> "RIGHT"
-                        Key.OK -> "ENTER"
-                        Key.BACK -> "BACK"
-                        else -> "ENTER"
-                    }
-                    val frame = "type:button\nname:$btnName\n\n"
-                    val sent = pointerSocket?.send(frame) ?: false
-                    if (!sent) {
-                        // Re-request pointer socket if needed
-                        commandSocket?.let { requestPointerSocket(it) }
-                    }
-                }
-                Key.VOLUME_UP -> {
-                    sendSsapRequest("ssap://audio/volumeUp")
-                }
-                Key.VOLUME_DOWN -> {
-                    sendSsapRequest("ssap://audio/volumeDown")
-                }
-                Key.MUTE -> {
-                    isMuted = !isMuted
-                    sendSsapRequest(
-                        uri = "ssap://audio/setMute",
-                        payload = JSONObject().put("mute", isMuted)
-                    )
-                }
+            Key.VOLUME_UP -> sendSsapRequest("ssap://audio/volumeUp")
+            Key.VOLUME_DOWN -> sendSsapRequest("ssap://audio/volumeDown")
+            Key.MUTE -> {
+                isMuted = !isMuted
+                sendSsapRequest(
+                    uri = "ssap://audio/setMute",
+                    payload = JSONObject().put("mute", isMuted)
+                )
             }
         }
     }
 
     // Pointer / Mouse Control for LG Magic Remote
     override fun sendPointerMove(dx: Float, dy: Float, down: Boolean) {
-        if (_connectionState.value !is ConnectionState.Connected) return
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
         val d = if (down) 1 else 0
         val frame = "type:move\ndx:$dx\ndy:$dy\ndown:$d\n\n"
-        val sent = pointerSocket?.send(frame) ?: false
-        if (!sent && pointerSocketPath != null) {
-            connectPointerSocket(pointerSocketPath!!)
-        }
+        dispatchPointerFrame(frame, queueIfUnavailable = false)
     }
 
     override fun sendPointerClick() {
-        if (_connectionState.value !is ConnectionState.Connected) return
-        val frame = "type:click\n\n"
-        val sent = pointerSocket?.send(frame) ?: false
-        if (!sent && pointerSocketPath != null) {
-            connectPointerSocket(pointerSocketPath!!)
-        }
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
+        dispatchPointerFrame("type:click\n\n", queueIfUnavailable = true)
     }
 
     override fun sendPointerScroll(dx: Float, dy: Float) {
-        if (_connectionState.value !is ConnectionState.Connected) return
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
         val frame = "type:scroll\ndx:$dx\ndy:$dy\n\n"
-        val sent = pointerSocket?.send(frame) ?: false
-        if (!sent && pointerSocketPath != null) {
-            connectPointerSocket(pointerSocketPath!!)
-        }
+        dispatchPointerFrame(frame, queueIfUnavailable = false)
     }
 
     override fun sendText(text: String) {
-        if (text.isEmpty() || _connectionState.value !is ConnectionState.Connected) return
-        scope.launch {
-            sendSsapRequest(
-                uri = "ssap://com.webos.service.ime/insertText",
-                payload = JSONObject().apply {
-                    put("text", text)
-                    put("replace", 0)
-                }
-            )
-        }
+        if (isDisposed || text.isEmpty() || _connectionState.value !is ConnectionState.Connected) return
+        sendSsapRequest(
+            uri = "ssap://com.webos.service.ime/insertText",
+            payload = JSONObject().apply {
+                put("text", text)
+                put("replace", 0)
+            }
+        )
     }
 
     override fun sendBackspace(count: Int) {
-        if (count <= 0 || _connectionState.value !is ConnectionState.Connected) return
-        scope.launch {
-            sendSsapRequest(
-                uri = "ssap://com.webos.service.ime/deleteCharacters",
-                payload = JSONObject().apply {
-                    put("count", count)
-                }
-            )
-        }
+        if (isDisposed || count <= 0 || _connectionState.value !is ConnectionState.Connected) return
+        sendSsapRequest(
+            uri = "ssap://com.webos.service.ime/deleteCharacters",
+            payload = JSONObject().apply {
+                put("count", count)
+            }
+        )
     }
 
     override fun sendEnter() {
-        if (_connectionState.value !is ConnectionState.Connected) return
-        scope.launch {
-            sendSsapRequest(
-                uri = "ssap://com.webos.service.ime/sendEnterKey",
-                payload = JSONObject()
-            )
-        }
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
+        sendSsapRequest(
+            uri = "ssap://com.webos.service.ime/sendEnterKey",
+            payload = JSONObject()
+        )
     }
 
     override fun setKeyboardActive(active: Boolean) {
         _keyboardSession.value = _keyboardSession.value.copy(isActive = active)
-        if (!active && _connectionState.value is ConnectionState.Connected) {
-            sendSsapRequest(
-                uri = "ssap://com.webos.service.ime/setKeyboardActive",
-                payload = JSONObject().apply {
-                    put("active", false)
-                }
-            )
-        }
     }
 
     private fun sendSsapRequest(uri: String, payload: JSONObject? = null) {
-        if (_connectionState.value !is ConnectionState.Connected) {
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) {
             Log.w(TAG, "Cannot send SSAP request before connection is registered: $uri")
             return
         }
@@ -547,19 +637,89 @@ class LgWebOsController(
                 put("payload", payload)
             }
         }
-        commandSocket?.send(req.toString())
+        activeCommandSocket?.send(req.toString())
     }
 
     override fun disconnect() {
-        try {
-            pointerSocket?.close(1000, "Disconnect")
-            commandSocket?.close(1000, "Disconnect")
-        } catch (_: Exception) {}
+        isDisposed = true
+        isRegistered = false
+        reconnectJob?.cancel()
+        cleanupSockets()
+        scope.cancel()
         _connectionState.value = ConnectionState.Disconnected
         _keyboardSession.value = KeyboardSession(isActive = false)
     }
 
     companion object {
         private const val TAG = "LgWebOsController"
+
+        private class TcpNoDelaySocketFactory(
+            private val delegate: SocketFactory = getDefault()
+        ) : SocketFactory() {
+            private fun configure(s: Socket): Socket = s.apply {
+                try {
+                    tcpNoDelay = true
+                    keepAlive = true
+                } catch (_: Exception) {}
+            }
+
+            override fun createSocket(): Socket = configure(delegate.createSocket())
+            override fun createSocket(host: String?, port: Int): Socket = configure(delegate.createSocket(host, port))
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                configure(delegate.createSocket(host, port, localHost, localPort))
+            override fun createSocket(host: InetAddress?, port: Int): Socket = configure(delegate.createSocket(host, port))
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                configure(delegate.createSocket(address, port, localAddress, localPort))
+        }
+
+        private class TcpNoDelaySSLSocketFactory(
+            private val delegate: SSLSocketFactory
+        ) : SSLSocketFactory() {
+            private fun configure(s: Socket): Socket = s.apply {
+                try {
+                    tcpNoDelay = true
+                    keepAlive = true
+                } catch (_: Exception) {}
+            }
+
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+            override fun createSocket(): Socket = configure(delegate.createSocket())
+            override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
+                configure(delegate.createSocket(s, host, port, autoClose))
+            override fun createSocket(host: String?, port: Int): Socket = configure(delegate.createSocket(host, port))
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                configure(delegate.createSocket(host, port, localHost, localPort))
+            override fun createSocket(host: InetAddress?, port: Int): Socket = configure(delegate.createSocket(host, port))
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                configure(delegate.createSocket(address, port, localAddress, localPort))
+        }
+
+        private val sharedHttpClient: OkHttpClient by lazy {
+            val trustManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+            }
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
+            }
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+            OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .socketFactory(TcpNoDelaySocketFactory())
+                .sslSocketFactory(TcpNoDelaySSLSocketFactory(sslContext.socketFactory), trustManager)
+                .hostnameVerifier { _, _ -> true }
+                .pingInterval(4, TimeUnit.SECONDS)
+                .connectTimeout(2500, TimeUnit.MILLISECONDS)
+                .writeTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
     }
 }

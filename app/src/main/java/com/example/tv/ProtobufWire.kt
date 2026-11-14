@@ -211,8 +211,10 @@ object ProtobufWire {
     }
 
     fun writeFramedMessage(out: OutputStream, payload: ByteArray) {
-        writeVarint(out, payload.size.toLong())
-        out.write(payload)
+        val frameBos = ByteArrayOutputStream(payload.size + 5)
+        writeVarint(frameBos, payload.size.toLong())
+        frameBos.write(payload)
+        out.write(frameBos.toByteArray())
         out.flush()
     }
 
