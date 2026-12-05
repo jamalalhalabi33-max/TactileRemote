@@ -5,10 +5,6 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,7 +68,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -90,6 +86,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
@@ -108,7 +105,6 @@ import com.example.ui.theme.LightBorder
 import com.example.ui.theme.LightButtonIcon
 import com.example.ui.theme.LightSurface
 import com.example.ui.theme.LocalThemeIsDark
-import com.example.ui.theme.StatusConnected
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -133,10 +129,11 @@ fun TvKeyboardInput(
     val focusRequester = remember { FocusRequester() }
 
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
+    var hasUserEdited by remember(session.sessionId) { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
-    // Synchronize initialText when a new TV input session opens (without clobbering mid-typing)
+    // Synchronize initialText only when opening or switching to a new TV input session
     LaunchedEffect(visible, session.sessionId) {
         if (visible) {
             val initial = session.initialText
@@ -144,6 +141,7 @@ fun TvKeyboardInput(
                 text = initial,
                 selection = TextRange(initial.length)
             )
+            hasUserEdited = false
             passwordVisible = false
             isSubmitting = false
         } else {
@@ -151,9 +149,9 @@ fun TvKeyboardInput(
         }
     }
 
-    // Also update if TV populates initialText shortly after opening while user hasn't typed yet
-    LaunchedEffect(session.initialText, session.sessionId) {
-        if (visible && textValue.text.isEmpty() && session.initialText.isNotEmpty()) {
+    // Only accept late initialText hydration before user has touched the field in this session
+    LaunchedEffect(session.initialText) {
+        if (visible && !hasUserEdited && textValue.text.isEmpty() && session.initialText.isNotEmpty()) {
             textValue = TextFieldValue(
                 text = session.initialText,
                 selection = TextRange(session.initialText.length)
@@ -179,6 +177,7 @@ fun TvKeyboardInput(
 
     fun triggerBackspace() {
         TactileHaptics.dpadTick(view)
+        hasUserEdited = true
         val current = textValue.text
         if (current.isNotEmpty()) {
             val selStart = textValue.selection.start.coerceIn(0, current.length)
@@ -261,59 +260,37 @@ fun TvKeyboardInput(
                         indication = null,
                         onClick = {}
                     )
-                    .padding(16.dp)
+                    .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 16.dp)
                     .testTag("tv_keyboard_bar")
             ) {
-                // Header: Live status dot + field label + LIVE pill + Backspace + Close
+                // Header: field label + Backspace + Close
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        LivePulseDot()
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = session.label,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = cardText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(StatusConnected.copy(alpha = 0.14f))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Text(
-                                text = "LIVE",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp
-                                ),
-                                color = StatusConnected
-                            )
-                        }
-                    }
+                    Text(
+                        text = session.label,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = cardText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 4.dp)
+                    )
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val actionBg = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
-                    val actionBorder = if (isDark) Color.White.copy(alpha = 0.10f) else LightBorder
+                    val actionBg = Color.White.copy(alpha = 0.08f)
+                    val actionBorder = Color.White.copy(alpha = 0.10f)
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        horizontalArrangement = Arrangement.spacedBy(0.dp)
                     ) {
                         // Tactile hold-to-repeat Backspace button (deletes even when phone field is empty)
                         Box(
@@ -403,11 +380,11 @@ fun TvKeyboardInput(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Sculpted recessed hardware input well
                 val wellShape = KEYBOARD_WELL_SHAPE
-                val wellBg = if (isDark) Color(0xFF101013) else Color(0xFFEAEFF5)
+                val wellBg = if (isDark) Color(0xFF101013) else Color(0xFF151517)
                 val leadingIcon = when {
                     session.isPassword -> Icons.Rounded.Lock
                     session.inputType == KeyboardInputType.SEARCH -> Icons.Rounded.Search
@@ -418,10 +395,12 @@ fun TvKeyboardInput(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(end = 4.dp)
+                        .defaultMinSize(minHeight = 52.dp)
                         .clip(wellShape)
                         .background(wellBg)
                         .border(1.5.dp, AccentBlue.copy(alpha = 0.80f), wellShape)
-                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -464,6 +443,7 @@ fun TvKeyboardInput(
                                 val oldText = textValue.text
                                 val newText = newValue.text
                                 if (oldText != newText) {
+                                    hasUserEdited = true
                                     remoteManager.sendTextEdit(oldText, newText)
                                 }
                                 textValue = newValue
@@ -481,6 +461,7 @@ fun TvKeyboardInput(
                                 VisualTransformation.None
                             },
                             keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
                                 keyboardType = when {
                                     session.isPassword -> KeyboardType.Password
                                     session.inputType == KeyboardInputType.URL -> KeyboardType.Uri
@@ -493,7 +474,7 @@ fun TvKeyboardInput(
                                 } else {
                                     ImeAction.Done
                                 },
-                                autoCorrectEnabled = !session.isPassword
+                                autoCorrectEnabled = false
                             ),
                             keyboardActions = KeyboardActions(
                                 onDone = { submitOnTv() },
@@ -514,6 +495,7 @@ fun TvKeyboardInput(
                                             Key.Backspace -> {
                                                 if (textValue.text.isEmpty()) {
                                                     TactileHaptics.dpadTick(view)
+                                                    hasUserEdited = true
                                                     remoteManager.sendBackspace(1)
                                                     true
                                                 } else {
@@ -548,6 +530,7 @@ fun TvKeyboardInput(
                         IconButton(
                             onClick = {
                                 TactileHaptics.dpadTick(view)
+                                hasUserEdited = true
                                 val current = textValue.text
                                 if (current.isNotEmpty()) {
                                     remoteManager.sendTextEdit(current, "")
@@ -567,43 +550,7 @@ fun TvKeyboardInput(
                         }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = if (session.existingTextLength > 0 && textValue.text.isEmpty()) {
-                        "TV field has existing text · Tap backspace above to delete"
-                    } else {
-                        "Instant sync active · Use keyboard Search/Done to submit"
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                    color = cardText.copy(alpha = 0.48f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
             }
         }
     }
-}
-
-@Composable
-private fun LivePulseDot() {
-    val transition = rememberInfiniteTransition(label = "liveKeyboardDot")
-    val pulseAlpha by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(750, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "liveDotAlpha"
-    )
-    Box(
-        modifier = Modifier
-            .size(8.dp)
-            .graphicsLayer { alpha = pulseAlpha }
-            .clip(CircleShape)
-            .background(StatusConnected)
-    )
 }

@@ -89,6 +89,23 @@ class LgWebOsController(
     private val pendingPointerFrames = ArrayDeque<PendingPointerFrame>(8)
     private val pointerLock = Any()
 
+    private sealed interface PendingImeOp {
+        data class InsertText(val text: String) : PendingImeOp
+        data class DeleteCharacters(val count: Int) : PendingImeOp
+        data object SendEnter : PendingImeOp
+    }
+
+    private val imeLock = Any()
+    private val imeQueue = ArrayDeque<PendingImeOp>()
+    private var imeInFlightReqId: String? = null
+    private var imeTimeoutJob: Job? = null
+
+    @Volatile
+    private var lastLocalEditAtMs: Long = 0L
+
+    @Volatile
+    private var hasLocalEditsInSession: Boolean = false
+
     override suspend fun connect() {
         connect(force = false)
     }
@@ -194,6 +211,7 @@ class LgWebOsController(
         synchronized(pointerLock) {
             pendingPointerFrames.clear()
         }
+        clearImeQueue()
     }
 
     private fun sendRegistration(webSocket: WebSocket) {
@@ -335,6 +353,9 @@ class LgWebOsController(
 
             when (type) {
                 "event", "response" -> {
+                    if (type == "response" && id.isNotEmpty()) {
+                        onImeResponseReceived(id)
+                    }
                     val payload = json.optJSONObject("payload")
                     val responseKey = payload?.optString("client-key")?.takeIf { it.isNotEmpty() }
                         ?: json.optString("client-key").takeIf { it.isNotEmpty() }
@@ -371,6 +392,9 @@ class LgWebOsController(
                     onRegistrationSucceeded(webSocket, key, port)
                 }
                 "error" -> {
+                    if (id.isNotEmpty()) {
+                        onImeResponseReceived(id)
+                    }
                     val error = json.optString("error", "Unknown error")
                     if (is409Error(json)) {
                         _connectionState.value = ConnectionState.PairingRequired(
@@ -441,6 +465,9 @@ class LgWebOsController(
         }
 
         if (!isFocused) {
+            lastLocalEditAtMs = 0L
+            hasLocalEditsInSession = false
+            clearImeQueue()
             _keyboardSession.value = KeyboardSession(isActive = false)
             return
         }
@@ -470,8 +497,18 @@ class LgWebOsController(
         }
 
         val prev = _keyboardSession.value
-        val isNewSession = !prev.isActive || focusChanged || isPassword != prev.isPassword
+        val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 1500L
+
+        if (prev.isActive && isPassword == prev.isPassword && (recentlyTypedLocally || hasLocalEditsInSession)) {
+            // Never overwrite active local composition or bump sessionId from delayed webOS IME echoes
+            return
+        }
+
+        val isNewSession = !prev.isActive ||
+            isPassword != prev.isPassword ||
+            (focusChanged && !recentlyTypedLocally)
         val sessionId = if (isNewSession) {
+            hasLocalEditsInSession = false
             keyboardSessionId.getAndIncrement().toLong()
         } else {
             prev.sessionId
@@ -642,41 +679,135 @@ class LgWebOsController(
 
     override fun sendText(text: String) {
         if (isDisposed || text.isEmpty() || _connectionState.value !is ConnectionState.Connected) return
-        sendSsapRequest(
-            uri = "ssap://com.webos.service.ime/insertText",
-            payload = JSONObject().apply {
-                put("text", text)
-                put("replace", false)
-            }
-        )
+        lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
+        enqueueImeOps(listOf(PendingImeOp.InsertText(text)))
     }
 
     override fun sendBackspace(count: Int) {
         if (isDisposed || count <= 0 || _connectionState.value !is ConnectionState.Connected) return
-        sendSsapRequest(
-            uri = "ssap://com.webos.service.ime/deleteCharacters",
-            payload = JSONObject().apply {
-                put("count", count)
-            }
-        )
+        lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
+        enqueueImeOps(listOf(PendingImeOp.DeleteCharacters(count)))
+    }
+
+    override fun sendTextEdit(oldText: String, newText: String) {
+        if (isDisposed || oldText == newText || _connectionState.value !is ConnectionState.Connected) return
+        lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
+        val prefix = TvController.commonPrefixLength(oldText, newText)
+        val deleteCount = oldText.length - prefix
+        val added = newText.substring(prefix)
+        val ops = buildList {
+            if (deleteCount > 0) add(PendingImeOp.DeleteCharacters(deleteCount))
+            if (added.isNotEmpty()) add(PendingImeOp.InsertText(added))
+        }
+        if (ops.isNotEmpty()) {
+            enqueueImeOps(ops)
+        }
     }
 
     override fun sendEnter() {
         if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
-        sendSsapRequest(
-            uri = "ssap://com.webos.service.ime/sendEnterKey",
-            payload = JSONObject()
-        )
+        enqueueImeOps(listOf(PendingImeOp.SendEnter))
     }
 
     override fun setKeyboardActive(active: Boolean) {
         _keyboardSession.value = _keyboardSession.value.copy(isActive = active)
     }
 
-    private fun sendSsapRequest(uri: String, payload: JSONObject? = null) {
+    private fun clearImeQueue() {
+        synchronized(imeLock) {
+            imeQueue.clear()
+            imeInFlightReqId = null
+            imeTimeoutJob?.cancel()
+            imeTimeoutJob = null
+        }
+    }
+
+    private fun enqueueImeOps(ops: List<PendingImeOp>) {
+        var dispatchNow: PendingImeOp? = null
+        synchronized(imeLock) {
+            for (op in ops) {
+                val tail = imeQueue.peekLast()
+                when {
+                    op is PendingImeOp.InsertText && tail is PendingImeOp.InsertText -> {
+                        imeQueue.pollLast()
+                        imeQueue.offerLast(PendingImeOp.InsertText(tail.text + op.text))
+                    }
+                    op is PendingImeOp.DeleteCharacters && tail is PendingImeOp.DeleteCharacters -> {
+                        imeQueue.pollLast()
+                        imeQueue.offerLast(PendingImeOp.DeleteCharacters(tail.count + op.count))
+                    }
+                    else -> imeQueue.offerLast(op)
+                }
+            }
+            if (imeInFlightReqId == null) {
+                dispatchNow = imeQueue.pollFirst()
+            }
+        }
+        dispatchNow?.let { dispatchImeOp(it) }
+    }
+
+    private fun onImeResponseReceived(id: String) {
+        var nextOp: PendingImeOp? = null
+        synchronized(imeLock) {
+            if (imeInFlightReqId != id) return
+            imeInFlightReqId = null
+            imeTimeoutJob?.cancel()
+            imeTimeoutJob = null
+            nextOp = imeQueue.pollFirst()
+        }
+        nextOp?.let { dispatchImeOp(it) }
+    }
+
+    private fun dispatchImeOp(op: PendingImeOp) {
+        if (isDisposed || _connectionState.value !is ConnectionState.Connected) {
+            clearImeQueue()
+            return
+        }
+        val uri: String
+        val payload: JSONObject
+        when (op) {
+            is PendingImeOp.InsertText -> {
+                uri = "ssap://com.webos.service.ime/insertText"
+                payload = JSONObject().apply {
+                    put("text", op.text)
+                    put("replace", false)
+                }
+            }
+            is PendingImeOp.DeleteCharacters -> {
+                uri = "ssap://com.webos.service.ime/deleteCharacters"
+                payload = JSONObject().apply {
+                    put("count", op.count)
+                }
+            }
+            is PendingImeOp.SendEnter -> {
+                uri = "ssap://com.webos.service.ime/sendEnterKey"
+                payload = JSONObject()
+            }
+        }
+
+        val reqId = sendSsapRequest(uri = uri, payload = payload)
+        if (reqId == null) {
+            clearImeQueue()
+            return
+        }
+
+        synchronized(imeLock) {
+            imeInFlightReqId = reqId
+            imeTimeoutJob?.cancel()
+            imeTimeoutJob = scope.launch {
+                delay(140L)
+                onImeResponseReceived(reqId)
+            }
+        }
+    }
+
+    private fun sendSsapRequest(uri: String, payload: JSONObject? = null): String? {
         if (isDisposed || _connectionState.value !is ConnectionState.Connected) {
             Log.w(TAG, "Cannot send SSAP request before connection is registered: $uri")
-            return
+            return null
         }
         val id = "req_${requestId.getAndIncrement()}"
         val req = JSONObject().apply {
@@ -687,7 +818,8 @@ class LgWebOsController(
                 put("payload", payload)
             }
         }
-        activeCommandSocket?.send(req.toString())
+        val sent = activeCommandSocket?.send(req.toString()) == true
+        return if (sent) id else null
     }
 
     override fun disconnect() {

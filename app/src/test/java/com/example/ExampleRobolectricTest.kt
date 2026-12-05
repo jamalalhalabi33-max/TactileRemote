@@ -229,4 +229,90 @@ class ExampleRobolectricTest {
 
         controller.disconnect()
     }
+
+    @Test
+    fun `android TV preserves sessionId during active typing when field counter increments`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = com.example.storage.TvStorage(context)
+        val device = com.example.model.TvDevice(
+            id = "atv_192.168.1.61",
+            name = "Google TV",
+            ip = "192.168.1.61",
+            brand = com.example.model.TvBrand.ANDROID_TV
+        )
+        val controller = com.example.tv.AndroidTvController(device, storage)
+
+        fun statusFrame(counter: Int, value: String): ByteArray {
+            val statusBos = java.io.ByteArrayOutputStream()
+            com.example.tv.ProtobufWire.writeInt32Field(statusBos, 1, counter)
+            com.example.tv.ProtobufWire.writeStringField(statusBos, 2, value)
+            com.example.tv.ProtobufWire.writeInt32Field(statusBos, 3, value.length)
+            com.example.tv.ProtobufWire.writeInt32Field(statusBos, 4, value.length)
+            com.example.tv.ProtobufWire.writeStringField(statusBos, 6, "Search")
+            val showBos = java.io.ByteArrayOutputStream()
+            com.example.tv.ProtobufWire.writeMessageField(showBos, 2, statusBos.toByteArray())
+            val outer = java.io.ByteArrayOutputStream()
+            com.example.tv.ProtobufWire.writeMessageField(outer, 22, showBos.toByteArray())
+            return outer.toByteArray()
+        }
+
+        // Open field with counter=1, empty text
+        controller.handleCommandFrame(statusFrame(1, ""), java.io.ByteArrayOutputStream())
+        val initialSession = controller.keyboardSession.value
+        assertEquals(true, initialSession.isActive)
+
+        // Simulate local edit via reflection or sendTextEdit after setting dummy output stream
+        val field = com.example.tv.AndroidTvController::class.java.getDeclaredField("commandOut")
+        field.isAccessible = true
+        field.set(controller, java.io.ByteArrayOutputStream())
+        controller.sendTextEdit("", "abc")
+
+        // TV echoes stale text with incremented counter_field = 2 and lower ime_counter = 1
+        controller.handleCommandFrame(statusFrame(2, "a"), java.io.ByteArrayOutputStream())
+        assertEquals(initialSession.sessionId, controller.keyboardSession.value.sessionId)
+        assertEquals("", controller.keyboardSession.value.initialText)
+
+        // Older RemoteImeBatchEdit echo must not roll imeCounter backward
+        val oldBatch = com.example.tv.ProtobufWire.encodeRemoteImeBatchEdit(0, 0, "a", imeCounter = 0, fieldCounter = 2)
+        controller.handleCommandFrame(oldBatch, java.io.ByteArrayOutputStream())
+        val imeField = com.example.tv.AndroidTvController::class.java.getDeclaredField("imeCounter")
+        imeField.isAccessible = true
+        val currentImeCounter = (imeField.get(controller) as java.util.concurrent.atomic.AtomicInteger).get()
+        assertEquals(true, currentImeCounter >= 1)
+
+        controller.disconnect()
+    }
+
+    @Test
+    fun `lg webOS preserves sessionId when stale focusChanged echoes arrive after local edits`() {
+        val device = com.example.model.TvDevice(
+            id = "lg_192.168.1.55",
+            name = "LG OLED",
+            ip = "192.168.1.55",
+            brand = com.example.model.TvBrand.LG_WEBOS
+        )
+        val controller = com.example.tv.LgWebOsController(device, onClientKeyUpdated = {})
+
+        controller.handleImePayload(
+            org.json.JSONObject("""{"currentWidget":{"focus":true,"value":"","contentType":"search"}}""")
+        )
+        val openSession = controller.keyboardSession.value
+        assertEquals(true, openSession.isActive)
+
+        // Mark session as locally edited
+        val editedField = com.example.tv.LgWebOsController::class.java.getDeclaredField("hasLocalEditsInSession")
+        editedField.isAccessible = true
+        editedField.setBoolean(controller, true)
+        val lastEditField = com.example.tv.LgWebOsController::class.java.getDeclaredField("lastLocalEditAtMs")
+        lastEditField.isAccessible = true
+        lastEditField.setLong(controller, System.currentTimeMillis())
+
+        // Delayed webOS echo with focusChanged=true and empty value must NOT reset sessionId
+        controller.handleImePayload(
+            org.json.JSONObject("""{"focusChanged":true,"currentWidget":{"focus":true,"value":"","contentType":"search"}}""")
+        )
+        assertEquals(openSession.sessionId, controller.keyboardSession.value.sessionId)
+
+        controller.disconnect()
+    }
 }

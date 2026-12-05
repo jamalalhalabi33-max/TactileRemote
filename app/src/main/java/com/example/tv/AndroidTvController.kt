@@ -62,6 +62,9 @@ class AndroidTvController(
     @Volatile
     private var lastFieldCounter: Int = -1
 
+    @Volatile
+    private var hasLocalEditsInSession: Boolean = false
+
     private var commandSocket: SSLSocket? = null
     private var commandOut: OutputStream? = null
     private var commandIn: InputStream? = null
@@ -364,7 +367,7 @@ class AndroidTvController(
             if (wireType == 0) {
                 val (v, afterVal) = readVarintFromArray(data, idx)
                 idx = afterVal
-                if (fieldNum == 1) imeCounter.set(v.toInt())
+                if (fieldNum == 1) imeCounter.updateAndGet { cur -> maxOf(cur, v.toInt()) }
                 if (fieldNum == 2) fieldCounter.set(v.toInt())
             } else if (wireType == 2) {
                 val (lenLong, afterLen) = readVarintFromArray(data, idx)
@@ -423,6 +426,8 @@ class AndroidTvController(
     private fun closeKeyboardSession() {
         trackedTvText = ""
         lastFieldCounter = -1
+        lastLocalEditAtMs = 0L
+        hasLocalEditsInSession = false
         _keyboardSession.value = KeyboardSession(isActive = false)
     }
 
@@ -492,21 +497,33 @@ class AndroidTvController(
         val isPassword = computeIsPassword(inputTypeFlags)
         val mappedInputType = computeInputType(inputTypeFlags, label)
 
-        val wasActive = _keyboardSession.value.isActive
-        val isNewField = !wasActive || counterVal != lastFieldCounter || isPassword != _keyboardSession.value.isPassword
-        val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 700L
+        val prev = _keyboardSession.value
+        val wasActive = prev.isActive
+        val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 1500L
 
-        if (!isNewField && recentlyTypedLocally) {
-            // Ignore stale echo from TV while user is typing rapidly
-            return
+        val isNewField = when {
+            !wasActive -> true
+            isPassword != prev.isPassword -> true
+            recentlyTypedLocally || hasLocalEditsInSession -> false
+            counterVal != lastFieldCounter &&
+                text != trackedTvText &&
+                (text.isEmpty() || !trackedTvText.startsWith(text)) -> true
+            else -> false
         }
 
         lastFieldCounter = counterVal
+
+        if (!isNewField && (recentlyTypedLocally || hasLocalEditsInSession)) {
+            // Preserve user's active local composition without clobbering or resetting sessionId
+            return
+        }
+
         trackedTvText = text
         val sessionId = if (isNewField) {
+            hasLocalEditsInSession = false
             keyboardSessionId.getAndIncrement().toLong()
         } else {
-            _keyboardSession.value.sessionId
+            prev.sessionId
         }
 
         _keyboardSession.value = KeyboardSession(
@@ -754,6 +771,7 @@ class AndroidTvController(
         val out = commandOut ?: return
         if (text.isEmpty()) return
         lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
         val cursorPos = trackedTvText.length
         trackedTvText += text
         val currentIme = imeCounter.getAndIncrement()
@@ -778,6 +796,7 @@ class AndroidTvController(
         val out = commandOut ?: return
         if (oldText == newText) return
         lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
 
         val prefix = TvController.commonPrefixLength(oldText, newText)
         val suffix = TvController.commonSuffixLength(oldText, newText, prefix)
@@ -802,33 +821,7 @@ class AndroidTvController(
             return
         }
 
-        if (suffix == 0 && replaceStart < oldText.length && replacement.isNotEmpty()) {
-            // Predictive word replacement at the end: delete replaced tail, then insert new suffix
-            val deleteCount = oldText.length - replaceStart
-            val currentIme = imeCounter.getAndIncrement()
-            val currentField = fieldCounter.get().coerceAtLeast(0)
-            val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
-                start = replaceStart,
-                end = replaceStart,
-                value = replacement,
-                imeCounter = currentIme,
-                fieldCounter = currentField
-            )
-            synchronized(out) {
-                try {
-                    repeat(deleteCount) {
-                        val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
-                        ProtobufWire.writeFramedMessage(out, msg)
-                    }
-                    ProtobufWire.writeFramedMessage(out, batchEdit)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error sending IME replacement: ${e.message}")
-                }
-            }
-            return
-        }
-
-        // Pure append or mid-string edit via RemoteImeBatchEdit
+        // Pure append or atomic range replacement via RemoteImeBatchEdit [replaceStart, replaceEnd)
         val currentIme = imeCounter.getAndIncrement()
         val currentField = fieldCounter.get().coerceAtLeast(0)
         val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
@@ -851,6 +844,7 @@ class AndroidTvController(
         val out = commandOut ?: return
         if (count <= 0) return
         lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
         if (trackedTvText.isNotEmpty()) {
             val keep = (trackedTvText.length - count).coerceAtLeast(0)
             trackedTvText = trackedTvText.substring(0, keep)
