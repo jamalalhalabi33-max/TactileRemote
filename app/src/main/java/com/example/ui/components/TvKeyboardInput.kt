@@ -129,21 +129,34 @@ fun TvKeyboardInput(
     val focusRequester = remember { FocusRequester() }
 
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
+    var lastInitializedSessionId by remember { mutableStateOf<Long?>(null) }
     var hasUserEdited by remember(session.sessionId) { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
-    // Synchronize initialText only when opening or switching to a new TV input session
-    LaunchedEffect(visible, session.sessionId) {
-        if (visible) {
-            val initial = session.initialText
-            textValue = TextFieldValue(
-                text = initial,
-                selection = TextRange(initial.length)
-            )
+    // Synchronize initialText only when a new TV input session starts; keep user's text if reopened
+    LaunchedEffect(visible, session.sessionId, session.isActive) {
+        if (!session.isActive) {
+            lastInitializedSessionId = null
+            textValue = TextFieldValue("")
             hasUserEdited = false
             passwordVisible = false
             isSubmitting = false
+            keyboardController?.hide()
+            return@LaunchedEffect
+        }
+        if (visible) {
+            isSubmitting = false
+            if (lastInitializedSessionId != session.sessionId) {
+                lastInitializedSessionId = session.sessionId
+                val initial = session.initialText
+                textValue = TextFieldValue(
+                    text = initial,
+                    selection = TextRange(initial.length)
+                )
+                hasUserEdited = false
+                passwordVisible = false
+            }
         } else {
             keyboardController?.hide()
         }
@@ -425,16 +438,18 @@ fun TvKeyboardInput(
                             )
                         }
 
-                        // Auto-focus & pop up soft keyboard the instant the input well mounts
-                        LaunchedEffect(session.sessionId) {
-                            delay(40)
-                            try {
-                                focusRequester.requestFocus()
-                            } catch (_: Exception) {}
-                            keyboardController?.show()
-                            delay(80)
-                            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                        // Auto-focus & pop up soft keyboard whenever the popup becomes visible
+                        LaunchedEffect(visible, session.sessionId) {
+                            if (visible) {
+                                delay(40)
+                                try {
+                                    focusRequester.requestFocus()
+                                } catch (_: Exception) {}
+                                keyboardController?.show()
+                                delay(80)
+                                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                            }
                         }
 
                         BasicTextField(

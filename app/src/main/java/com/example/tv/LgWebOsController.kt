@@ -464,7 +464,13 @@ class LgWebOsController(
             else -> false
         }
 
-        if (!isFocused) {
+        val cursorPos = when {
+            currentWidget != null && currentWidget.has("cursorPosition") -> currentWidget.optInt("cursorPosition", 0)
+            payload.has("cursorPosition") -> payload.optInt("cursorPosition", 0)
+            else -> 0
+        }
+
+        if (!isFocused || cursorPos < 0) {
             lastLocalEditAtMs = 0L
             hasLocalEditsInSession = false
             clearImeQueue()
@@ -498,15 +504,15 @@ class LgWebOsController(
 
         val prev = _keyboardSession.value
         val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 1500L
+        val fieldSwitched = !recentlyTypedLocally &&
+            (focusChanged || isPassword != prev.isPassword || mappedType != prev.inputType)
 
-        if (prev.isActive && isPassword == prev.isPassword && (recentlyTypedLocally || hasLocalEditsInSession)) {
+        if (prev.isActive && !fieldSwitched && (recentlyTypedLocally || hasLocalEditsInSession)) {
             // Never overwrite active local composition or bump sessionId from delayed webOS IME echoes
             return
         }
 
-        val isNewSession = !prev.isActive ||
-            isPassword != prev.isPassword ||
-            (focusChanged && !recentlyTypedLocally)
+        val isNewSession = !prev.isActive || fieldSwitched
         val sessionId = if (isNewSession) {
             hasLocalEditsInSession = false
             keyboardSessionId.getAndIncrement().toLong()
@@ -798,7 +804,7 @@ class LgWebOsController(
             imeInFlightReqId = reqId
             imeTimeoutJob?.cancel()
             imeTimeoutJob = scope.launch {
-                delay(140L)
+                delay(300L)
                 onImeResponseReceived(reqId)
             }
         }

@@ -49,8 +49,8 @@ class AndroidTvController(
     private val _keyboardSession = MutableStateFlow(KeyboardSession())
     override val keyboardSession: StateFlow<KeyboardSession> = _keyboardSession.asStateFlow()
 
-    private val imeCounter = AtomicInteger(1)
-    private val fieldCounter = AtomicInteger(1)
+    private val imeCounter = AtomicInteger(0)
+    private val fieldCounter = AtomicInteger(0)
     private val keyboardSessionId = AtomicInteger(1)
 
     @Volatile
@@ -151,6 +151,10 @@ class AndroidTvController(
         commandSocket = socket
         commandOut = socket.outputStream
         commandIn = socket.inputStream
+
+        imeCounter.set(0)
+        fieldCounter.set(0)
+        closeKeyboardSession()
 
         // Send RemoteConfigure
         val configMsg = ProtobufWire.encodeRemoteConfigure()
@@ -322,7 +326,15 @@ class AndroidTvController(
         }
 
         if (statusBytes != null) {
-            parseTextFieldStatus(statusBytes, isOpen = true, fallbackLabel = appLabel)
+            // RemoteImeKeyInject (field 20) fires on D-pad focus / app switches even before
+            // clicking OK to open a cursor. Never start a new keyboard session from it; only
+            // sync or close an already-open session (e.g. negative selection when leaving a field).
+            parseTextFieldStatus(
+                data = statusBytes,
+                isOpen = true,
+                fallbackLabel = appLabel,
+                allowOpenNewSession = false
+            )
         } else {
             closeKeyboardSession()
         }
@@ -358,6 +370,9 @@ class AndroidTvController(
     }
 
     internal fun parseImeBatchEdit(data: ByteArray) {
+        var parsedIme = 0
+        var parsedField = 0
+        var hasField = false
         var idx = 0
         while (idx < data.size) {
             val (tag, nextIdx) = readVarintFromArray(data, idx)
@@ -367,8 +382,11 @@ class AndroidTvController(
             if (wireType == 0) {
                 val (v, afterVal) = readVarintFromArray(data, idx)
                 idx = afterVal
-                if (fieldNum == 1) imeCounter.updateAndGet { cur -> maxOf(cur, v.toInt()) }
-                if (fieldNum == 2) fieldCounter.set(v.toInt())
+                if (fieldNum == 1) parsedIme = v.toInt()
+                if (fieldNum == 2) {
+                    parsedField = v.toInt()
+                    hasField = true
+                }
             } else if (wireType == 2) {
                 val (lenLong, afterLen) = readVarintFromArray(data, idx)
                 val l = lenLong.toInt()
@@ -381,6 +399,15 @@ class AndroidTvController(
             } else {
                 break
             }
+        }
+        val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 600L
+        if (recentlyTypedLocally) {
+            imeCounter.updateAndGet { cur -> maxOf(cur, parsedIme) }
+        } else {
+            imeCounter.set(parsedIme)
+        }
+        if (hasField) {
+            fieldCounter.set(parsedField)
         }
     }
 
@@ -417,7 +444,7 @@ class AndroidTvController(
         }
 
         if (statusBytes != null) {
-            parseTextFieldStatus(statusBytes, isOpen = true)
+            parseTextFieldStatus(statusBytes, isOpen = true, allowOpenNewSession = true)
         } else {
             closeKeyboardSession()
         }
@@ -434,7 +461,8 @@ class AndroidTvController(
     private fun parseTextFieldStatus(
         data: ByteArray,
         isOpen: Boolean,
-        fallbackLabel: String? = null
+        fallbackLabel: String? = null,
+        allowOpenNewSession: Boolean = true
     ) {
         if (!isOpen) {
             closeKeyboardSession()
@@ -442,7 +470,7 @@ class AndroidTvController(
         }
         var text = ""
         var label = fallbackLabel ?: "Google TV Keyboard"
-        var counterVal = fieldCounter.get()
+        var counterVal = 0
         var startPos = 0
         var endPos = 0
         var hasStart = false
@@ -487,27 +515,35 @@ class AndroidTvController(
             }
         }
 
-        // Negative selection (-1) means field lost focus / IME closed
+        // Negative selection (-1) means no active text cursor / IME closed
         if ((hasStart && startPos < 0) || (hasEnd && endPos < 0)) {
             closeKeyboardSession()
             return
         }
 
         fieldCounter.set(counterVal)
-        val isPassword = computeIsPassword(inputTypeFlags)
-        val mappedInputType = computeInputType(inputTypeFlags, label)
 
         val prev = _keyboardSession.value
         val wasActive = prev.isActive
+        if (!wasActive && !allowOpenNewSession) {
+            // Do not activate keyboard UI from D-pad focus hover alone
+            return
+        }
+
+        val isPassword = computeIsPassword(inputTypeFlags)
+        val mappedInputType = computeInputType(inputTypeFlags, label)
         val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 1500L
+        val isEchoOfLocalText = text == trackedTvText ||
+            (recentlyTypedLocally && (text.isEmpty() || trackedTvText.startsWith(text)))
 
         val isNewField = when {
             !wasActive -> true
             isPassword != prev.isPassword -> true
-            recentlyTypedLocally || hasLocalEditsInSession -> false
-            counterVal != lastFieldCounter &&
-                text != trackedTvText &&
-                (text.isEmpty() || !trackedTvText.startsWith(text)) -> true
+            mappedInputType != prev.inputType -> true
+            label != prev.label && !recentlyTypedLocally -> true
+            isEchoOfLocalText -> false
+            recentlyTypedLocally -> false
+            counterVal != lastFieldCounter && text != trackedTvText -> true
             else -> false
         }
 

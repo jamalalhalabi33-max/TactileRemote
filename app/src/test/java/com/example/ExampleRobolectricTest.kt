@@ -166,7 +166,35 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `android TV parses empty focus open and closes on negative selection or empty show request`() {
+    fun `lg webOS ignores negative cursorPosition and opens only when cursor is active`() {
+        val device = com.example.model.TvDevice(
+            id = "lg_192.168.1.51",
+            name = "LG OLED",
+            ip = "192.168.1.51",
+            brand = com.example.model.TvBrand.LG_WEBOS
+        )
+        val controller = com.example.tv.LgWebOsController(device, onClientKeyUpdated = {})
+
+        // D-pad hover / no insertion point (-1 cursorPosition) must not activate keyboard
+        controller.handleImePayload(
+            org.json.JSONObject(
+                """{"currentWidget":{"focus":true,"value":"","cursorPosition":-1}}"""
+            )
+        )
+        assertEquals(false, controller.keyboardSession.value.isActive)
+
+        // Clicking OK activates cursor (cursorPosition >= 0)
+        controller.handleImePayload(
+            org.json.JSONObject(
+                """{"currentWidget":{"focus":true,"value":"","cursorPosition":0,"contentType":"search"}}"""
+            )
+        )
+        assertEquals(true, controller.keyboardSession.value.isActive)
+        controller.disconnect()
+    }
+
+    @Test
+    fun `android TV ignores D-pad hover RemoteImeKeyInject, opens on RemoteImeShowRequest, and syncs imeCounter to 0`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val storage = com.example.storage.TvStorage(context)
         val device = com.example.model.TvDevice(
@@ -177,7 +205,7 @@ class ExampleRobolectricTest {
         )
         val controller = com.example.tv.AndroidTvController(device, storage)
 
-        // Build RemoteTextFieldStatus (counter=2, value="", start=0, end=0, inputType=1|0x80 password, label="Password")
+        // Build RemoteTextFieldStatus (counter=2, value="", start=0, end=0, inputType=1|0x80 password, label="Wi-Fi Password")
         val statusBos = java.io.ByteArrayOutputStream()
         com.example.tv.ProtobufWire.writeInt32Field(statusBos, 1, 2)
         com.example.tv.ProtobufWire.writeStringField(statusBos, 2, "")
@@ -186,7 +214,7 @@ class ExampleRobolectricTest {
         com.example.tv.ProtobufWire.writeInt32Field(statusBos, 5, 0x81)
         com.example.tv.ProtobufWire.writeStringField(statusBos, 6, "Wi-Fi Password")
 
-        // Wrap in RemoteImeKeyInject (field 20): app_info + text_field_status(2)
+        // 1. RemoteImeKeyInject (field 20) on D-pad hover must NOT activate keyboard before user clicks OK
         val keyInjectBos = java.io.ByteArrayOutputStream()
         val appInfoBos = java.io.ByteArrayOutputStream()
         com.example.tv.ProtobufWire.writeStringField(appInfoBos, 10, "Settings")
@@ -197,24 +225,35 @@ class ExampleRobolectricTest {
         com.example.tv.ProtobufWire.writeMessageField(frame20Bos, 20, keyInjectBos.toByteArray())
 
         controller.handleCommandFrame(frame20Bos.toByteArray(), java.io.ByteArrayOutputStream())
+        assertEquals(false, controller.keyboardSession.value.isActive)
+
+        // 2. Clicking OK fires RemoteImeShowRequest (field 22), activating keyboard session
+        val showOpenBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(showOpenBos, 2, statusBos.toByteArray())
+        val frame22OpenBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(frame22OpenBos, 22, showOpenBos.toByteArray())
+
+        controller.handleCommandFrame(frame22OpenBos.toByteArray(), java.io.ByteArrayOutputStream())
         val session = controller.keyboardSession.value
         assertEquals(true, session.isActive)
         assertEquals("Wi-Fi Password", session.label)
         assertEquals(true, session.isPassword)
 
-        // Echoed RemoteImeBatchEdit must not clear the open keyboard session
-        val batchFrame = com.example.tv.ProtobufWire.encodeRemoteImeBatchEdit(0, 0, "abc", imeCounter = 5, fieldCounter = 2)
-        controller.handleCommandFrame(batchFrame, java.io.ByteArrayOutputStream())
-        assertEquals(true, controller.keyboardSession.value.isActive)
+        // 3. Initial RemoteImeBatchEdit with ime_counter=0 syncs imeCounter to 0 when not actively typing
+        val zeroBatchFrame = com.example.tv.ProtobufWire.encodeRemoteImeBatchEdit(0, 0, "", imeCounter = 0, fieldCounter = 2)
+        controller.handleCommandFrame(zeroBatchFrame, java.io.ByteArrayOutputStream())
+        val imeField = com.example.tv.AndroidTvController::class.java.getDeclaredField("imeCounter")
+        imeField.isAccessible = true
+        assertEquals(0, (imeField.get(controller) as java.util.concurrent.atomic.AtomicInteger).get())
 
-        // Empty RemoteImeShowRequest (field 22 with empty payload) closes session
+        // 4. Empty RemoteImeShowRequest (field 22 with empty payload) closes session
         val closeBos = java.io.ByteArrayOutputStream()
         com.example.tv.ProtobufWire.writeMessageField(closeBos, 22, ByteArray(0))
         controller.handleCommandFrame(closeBos.toByteArray(), java.io.ByteArrayOutputStream())
         assertEquals(false, controller.keyboardSession.value.isActive)
 
-        // Re-open then close with selection (-1, -1)
-        controller.handleCommandFrame(frame20Bos.toByteArray(), java.io.ByteArrayOutputStream())
+        // 5. Re-open then close with negative selection (-1, -1)
+        controller.handleCommandFrame(frame22OpenBos.toByteArray(), java.io.ByteArrayOutputStream())
         assertEquals(true, controller.keyboardSession.value.isActive)
         val negStatusBos = java.io.ByteArrayOutputStream()
         com.example.tv.ProtobufWire.writeInt32Field(negStatusBos, 1, 3)

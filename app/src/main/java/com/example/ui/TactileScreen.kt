@@ -15,11 +15,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -101,17 +99,13 @@ fun TactileScreen(
     val connectionState by remoteManager.connectionState.collectAsState()
     val keyboardSession by remoteManager.keyboardSession.collectAsState()
     var showDevicesSheet by remember { mutableStateOf(false) }
-    var dismissedSessionId by remember { mutableStateOf<Long?>(null) }
+    var showKeyboardPopup by remember { mutableStateOf(false) }
 
-    LaunchedEffect(keyboardSession.isActive) {
-        if (!keyboardSession.isActive) {
-            dismissedSessionId = null
+    LaunchedEffect(keyboardSession.isActive, showDevicesSheet) {
+        if (!keyboardSession.isActive || showDevicesSheet) {
+            showKeyboardPopup = false
         }
     }
-
-    val showKeyboardPopup = keyboardSession.isActive &&
-        !showDevicesSheet &&
-        dismissedSessionId != keyboardSession.sessionId
 
     // LG Magic Remote mouse/touchpad mode toggle
     var isMouseMode by remember { mutableStateOf(false) }
@@ -209,6 +203,8 @@ fun TactileScreen(
         val lowerBlockHeight = (availableHeight * 0.28f).coerceIn(150.dp, 230.dp)
         val dpadDiameter = (screenWidth - 32.dp).coerceAtMost(availableHeight * 0.54f).coerceAtLeast(240.dp)
 
+        val showKeyboardButton = keyboardSession.isActive && !showKeyboardPopup && !showDevicesSheet
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -220,9 +216,7 @@ fun TactileScreen(
                 ),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            val showReopenKeyboard = keyboardSession.isActive && !showKeyboardPopup && !showDevicesSheet
-
-            // Top Header: Theme Switch (left), Status Pill (center), Keyboard Reopen / Mouse Toggle (right)
+            // Top Header: Theme Switch (left), Status Pill (center), Mouse Toggle or Keyboard Button (right)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -277,104 +271,71 @@ fun TactileScreen(
                     },
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(horizontal = if (showReopenKeyboard && isLgConnected) 100.dp else 52.dp)
+                        .padding(horizontal = 52.dp)
                 )
 
-                // Top-right: Circular Keyboard button (when popup dismissed) + Mouse Toggle (when LG connected)
-                Row(
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    AnimatedVisibility(
-                        visible = showReopenKeyboard,
-                        enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.85f, animationSpec = tween(160)),
-                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .shadow(
-                                    elevation = if (!isDark) 4.dp else 0.dp,
-                                    shape = CircleShape,
-                                    ambientColor = Color.Black.copy(alpha = 0.05f),
-                                    spotColor = Color.Black.copy(alpha = 0.08f)
-                                )
-                                .clip(CircleShape)
-                                .background(if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface)
-                                .then(
-                                    if (isDark) Modifier.border(1.dp, DarkBorder, CircleShape)
-                                    else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                                )
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = remember { ripple(bounded = true) },
-                                    onClick = {
-                                        TactileHaptics.dpadTick(view)
-                                        dismissedSessionId = null
-                                    }
-                                )
-                                .testTag("reopen_keyboard_button")
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription = "Open TV keyboard"
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Keyboard,
-                                contentDescription = null,
-                                tint = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                                modifier = Modifier.size(20.dp)
+                // Top-right slot: Mouse Toggle on LG webOS, or Keyboard Button on Android TV
+                if (isLgConnected) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .size(42.dp)
+                            .shadow(
+                                elevation = if (!isDark) 4.dp else 0.dp,
+                                shape = CircleShape,
+                                ambientColor = Color.Black.copy(alpha = 0.05f),
+                                spotColor = Color.Black.copy(alpha = 0.08f)
                             )
-                        }
-                    }
-
-                    if (isLgConnected) {
-                        Box(
+                            .clip(CircleShape)
+                            .background(
+                                if (isMouseMode) AccentBlue
+                                else if (!isDark) LightButtonBase
+                                else MaterialTheme.colorScheme.surface
+                            )
+                            .then(
+                                if (isDark && !isMouseMode) Modifier.border(1.dp, DarkBorder, CircleShape)
+                                else if (!isDark && !isMouseMode) Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                                else Modifier
+                            )
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = remember { ripple(bounded = true) },
+                                onClick = {
+                                    isMouseMode = !isMouseMode
+                                    TactileHaptics.dpadTick(view)
+                                }
+                            )
+                            .testTag("mouse_mode_toggle_button")
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = if (isMouseMode) "Switch to D-pad" else "Switch to Magic Remote mouse pointer"
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NearMe,
+                            contentDescription = null,
+                            tint = if (isMouseMode) Color.White
+                            else if (!isDark) LightButtonIcon
+                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
                             modifier = Modifier
-                                .size(42.dp)
-                                .shadow(
-                                    elevation = if (!isDark) 4.dp else 0.dp,
-                                    shape = CircleShape,
-                                    ambientColor = Color.Black.copy(alpha = 0.05f),
-                                    spotColor = Color.Black.copy(alpha = 0.08f)
-                                )
-                                .clip(CircleShape)
-                                .background(
-                                    if (isMouseMode) AccentBlue
-                                    else if (!isDark) LightButtonBase
-                                    else MaterialTheme.colorScheme.surface
-                                )
-                                .then(
-                                    if (isDark && !isMouseMode) Modifier.border(1.dp, DarkBorder, CircleShape)
-                                    else if (!isDark && !isMouseMode) Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                                    else Modifier
-                                )
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = remember { ripple(bounded = true) },
-                                    onClick = {
-                                        isMouseMode = !isMouseMode
-                                        TactileHaptics.dpadTick(view)
-                                    }
-                                )
-                                .testTag("mouse_mode_toggle_button")
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription = if (isMouseMode) "Switch to D-pad" else "Switch to Magic Remote mouse pointer"
-                                },
-                            contentAlignment = Alignment.Center
+                                .size(20.dp)
+                                .graphicsLayer { rotationZ = -45f }
+                        )
+                    }
+                } else {
+                    Box(modifier = Modifier.align(Alignment.CenterEnd)) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showKeyboardButton,
+                            enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.85f, animationSpec = tween(160)),
+                            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120))
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.NearMe,
-                                contentDescription = null,
-                                tint = if (isMouseMode) Color.White
-                                else if (!isDark) LightButtonIcon
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .graphicsLayer { rotationZ = -45f }
+                            KeyboardCircleButton(
+                                isDark = isDark,
+                                onClick = {
+                                    TactileHaptics.dpadTick(view)
+                                    showKeyboardPopup = true
+                                }
                             )
                         }
                     }
@@ -445,6 +406,33 @@ fun TactileScreen(
             Spacer(modifier = Modifier.weight(0.08f))
         }
 
+        // On LG webOS, place circular keyboard button cleanly below the top-right mouse button
+        if (isLgConnected) {
+            AnimatedVisibility(
+                visible = showKeyboardButton,
+                enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.85f, animationSpec = tween(160)),
+                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(
+                        top = statusBarPadding + 28.dp + 42.dp + 12.dp,
+                        end = 20.dp
+                    )
+                    .graphicsLayer {
+                        alpha = pillAlpha.value
+                        translationY = pillY.value.dp.toPx()
+                    }
+            ) {
+                KeyboardCircleButton(
+                    isDark = isDark,
+                    onClick = {
+                        TactileHaptics.dpadTick(view)
+                        showKeyboardPopup = true
+                    }
+                )
+            }
+        }
+
         // Devices Sheet (reworked in-app overlay)
         DevicesSheet(
             visible = showDevicesSheet,
@@ -455,16 +443,58 @@ fun TactileScreen(
             }
         )
 
-        // Fully automatic TV Keyboard Popup (opens when TV input focuses, syncs in real time)
+        // Manual TV Keyboard Popup (opened via top-right circular keyboard button, syncs in real time)
         TvKeyboardInput(
             session = keyboardSession,
             visible = showKeyboardPopup,
             remoteManager = remoteManager,
             onDismiss = {
-                dismissedSessionId = keyboardSession.sessionId
+                showKeyboardPopup = false
                 keepFullScreen()
             },
             modifier = Modifier.fillMaxSize()
+        )
+    }
+}
+
+@Composable
+private fun KeyboardCircleButton(
+    isDark: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(42.dp)
+            .shadow(
+                elevation = if (!isDark) 4.dp else 0.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.05f),
+                spotColor = Color.Black.copy(alpha = 0.08f)
+            )
+            .clip(CircleShape)
+            .background(if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface)
+            .then(
+                if (isDark) Modifier.border(1.dp, DarkBorder, CircleShape)
+                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = remember { ripple(bounded = true) },
+                onClick = onClick
+            )
+            .testTag("reopen_keyboard_button")
+            .semantics {
+                role = Role.Button
+                contentDescription = "Open TV keyboard"
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Keyboard,
+            contentDescription = null,
+            tint = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            modifier = Modifier.size(20.dp)
         )
     }
 }
