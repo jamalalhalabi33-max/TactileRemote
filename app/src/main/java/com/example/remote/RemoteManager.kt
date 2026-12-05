@@ -76,13 +76,21 @@ class RemoteManager(
 
         scope.launch(Dispatchers.IO) {
             for (key in keyChannel) {
-                processKey(key)
+                try {
+                    processKey(key)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error processing key event: ${e.message}", e)
+                }
             }
         }
 
         scope.launch(Dispatchers.IO) {
             for (imeOp in imeChannel) {
-                imeOp()
+                try {
+                    imeOp()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error executing IME operation: ${e.message}", e)
+                }
             }
         }
 

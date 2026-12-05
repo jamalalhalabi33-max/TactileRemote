@@ -98,6 +98,7 @@ class LgWebOsController(
     private val imeLock = Any()
     private val imeQueue = ArrayDeque<PendingImeOp>()
     private var imeInFlightReqId: String? = null
+    private var imeInFlightOp: PendingImeOp? = null
     private var imeTimeoutJob: Job? = null
 
     @Volatile
@@ -393,7 +394,7 @@ class LgWebOsController(
                 }
                 "error" -> {
                     if (id.isNotEmpty()) {
-                        onImeResponseReceived(id)
+                        onImeResponseReceived(id, isError = true)
                     }
                     val error = json.optString("error", "Unknown error")
                     if (is409Error(json)) {
@@ -727,6 +728,7 @@ class LgWebOsController(
         synchronized(imeLock) {
             imeQueue.clear()
             imeInFlightReqId = null
+            imeInFlightOp = null
             imeTimeoutJob?.cancel()
             imeTimeoutJob = null
         }
@@ -756,14 +758,22 @@ class LgWebOsController(
         dispatchNow?.let { dispatchImeOp(it) }
     }
 
-    private fun onImeResponseReceived(id: String) {
+    private fun onImeResponseReceived(id: String, isError: Boolean = false) {
         var nextOp: PendingImeOp? = null
+        var failedEnter = false
         synchronized(imeLock) {
             if (imeInFlightReqId != id) return
+            if (isError && imeInFlightOp is PendingImeOp.SendEnter) {
+                failedEnter = true
+            }
             imeInFlightReqId = null
+            imeInFlightOp = null
             imeTimeoutJob?.cancel()
             imeTimeoutJob = null
             nextOp = imeQueue.pollFirst()
+        }
+        if (failedEnter) {
+            send(Key.OK)
         }
         nextOp?.let { dispatchImeOp(it) }
     }
@@ -803,6 +813,7 @@ class LgWebOsController(
 
         synchronized(imeLock) {
             imeInFlightReqId = reqId
+            imeInFlightOp = op
             imeTimeoutJob?.cancel()
             imeTimeoutJob = scope.launch {
                 delay(300L)

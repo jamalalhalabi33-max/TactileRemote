@@ -113,6 +113,8 @@ import kotlinx.coroutines.launch
 private val KEYBOARD_CARD_SHAPE = RoundedCornerShape(28.dp)
 private val KEYBOARD_WELL_SHAPE = RoundedCornerShape(18.dp)
 
+private class SyncedTextState(var text: String = "")
+
 @Composable
 fun TvKeyboardInput(
     session: KeyboardSession,
@@ -129,8 +131,9 @@ fun TvKeyboardInput(
     val focusRequester = remember { FocusRequester() }
 
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
+    val syncedText = remember { SyncedTextState() }
     var lastInitializedSessionId by remember { mutableStateOf<Long?>(null) }
-    var hasUserEdited by remember(session.sessionId) { mutableStateOf(false) }
+    var hasUserEdited by remember { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
@@ -140,12 +143,13 @@ fun TvKeyboardInput(
             isSubmitting = false
             val isManualToActiveHandoff = lastInitializedSessionId == 0L &&
                 hasUserEdited &&
-                textValue.text.isNotEmpty() &&
-                (session.initialText.isEmpty() || textValue.text.startsWith(session.initialText))
+                syncedText.text.isNotEmpty() &&
+                (session.initialText.isEmpty() || syncedText.text.startsWith(session.initialText))
             if (lastInitializedSessionId != session.sessionId) {
                 lastInitializedSessionId = session.sessionId
                 if (!isManualToActiveHandoff) {
                     val initial = session.initialText
+                    syncedText.text = initial
                     textValue = TextFieldValue(
                         text = initial,
                         selection = TextRange(initial.length)
@@ -163,6 +167,7 @@ fun TvKeyboardInput(
     LaunchedEffect(session.isActive) {
         if (prevSessionActive && !session.isActive && !visible) {
             lastInitializedSessionId = null
+            syncedText.text = ""
             textValue = TextFieldValue("")
             hasUserEdited = false
             passwordVisible = false
@@ -173,7 +178,8 @@ fun TvKeyboardInput(
 
     // Only accept late initialText hydration before user has touched the field in this session
     LaunchedEffect(session.initialText) {
-        if (visible && !hasUserEdited && textValue.text.isEmpty() && session.initialText.isNotEmpty()) {
+        if (visible && !hasUserEdited && syncedText.text.isEmpty() && session.initialText.isNotEmpty()) {
+            syncedText.text = session.initialText
             textValue = TextFieldValue(
                 text = session.initialText,
                 selection = TextRange(session.initialText.length)
@@ -193,6 +199,7 @@ fun TvKeyboardInput(
         isSubmitting = true
         TactileHaptics.okClick(view)
         remoteManager.sendEnter()
+        syncedText.text = ""
         textValue = TextFieldValue("")
         hasUserEdited = false
         lastInitializedSessionId = null
@@ -204,7 +211,7 @@ fun TvKeyboardInput(
     fun triggerBackspace() {
         TactileHaptics.dpadTick(view)
         hasUserEdited = true
-        val current = textValue.text
+        val current = syncedText.text
         if (current.isNotEmpty()) {
             val selStart = textValue.selection.start.coerceIn(0, current.length)
             val selEnd = textValue.selection.end.coerceIn(0, current.length)
@@ -216,6 +223,7 @@ fun TvKeyboardInput(
                 current.dropLast(1)
             }
             val newCursor = if (selStart != selEnd) minOf(selStart, selEnd) else (selStart - 1).coerceAtLeast(0)
+            syncedText.text = nextText
             remoteManager.sendTextEdit(current, nextText)
             textValue = TextFieldValue(text = nextText, selection = TextRange(newCursor))
         } else {
@@ -480,10 +488,11 @@ fun TvKeyboardInput(
                         BasicTextField(
                             value = textValue,
                             onValueChange = { newValue ->
-                                val oldText = textValue.text
+                                val oldText = syncedText.text
                                 val newText = newValue.text
                                 if (oldText != newText) {
                                     hasUserEdited = true
+                                    syncedText.text = newText
                                     remoteManager.sendTextEdit(oldText, newText)
                                 }
                                 textValue = newValue
@@ -571,8 +580,9 @@ fun TvKeyboardInput(
                             onClick = {
                                 TactileHaptics.dpadTick(view)
                                 hasUserEdited = true
-                                val current = textValue.text
+                                val current = syncedText.text
                                 if (current.isNotEmpty()) {
+                                    syncedText.text = ""
                                     remoteManager.sendTextEdit(current, "")
                                     textValue = TextFieldValue("")
                                 }

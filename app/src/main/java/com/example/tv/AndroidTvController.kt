@@ -57,6 +57,15 @@ class AndroidTvController(
     private var trackedTvText: String = ""
 
     @Volatile
+    private var tvConfirmedText: String = ""
+
+    @Volatile
+    private var hasConfirmedImeSession: Boolean = false
+
+    @Volatile
+    private var hasRepliedRemoteConfigure: Boolean = false
+
+    @Volatile
     private var lastLocalEditAtMs: Long = 0L
 
     @Volatile
@@ -154,15 +163,12 @@ class AndroidTvController(
 
         imeCounter.set(0)
         fieldCounter.set(0)
+        hasRepliedRemoteConfigure = false
         closeKeyboardSession()
 
-        // Send RemoteConfigure
+        // Send initial RemoteConfigure; TV's own RemoteConfigure frame is also replied to below
         val configMsg = ProtobufWire.encodeRemoteConfigure()
         ProtobufWire.writeFramedMessage(commandOut!!, configMsg)
-
-        // Send RemoteSetActive
-        val activeMsg = ProtobufWire.encodeRemoteSetActive(622)
-        ProtobufWire.writeFramedMessage(commandOut!!, activeMsg)
 
         _connectionState.value = ConnectionState.Connected
         startReadLoop()
@@ -234,7 +240,16 @@ class AndroidTvController(
                 }
 
                 if (fieldNum == 1) { // remote_configure
-                    Log.d(TAG, "TV remote_configure acknowledged")
+                    Log.d(TAG, "TV remote_configure received")
+                    if (!hasRepliedRemoteConfigure) {
+                        hasRepliedRemoteConfigure = true
+                        val cfgResp = ProtobufWire.encodeRemoteConfigure()
+                        val actResp = ProtobufWire.encodeRemoteSetActive(622)
+                        synchronized(out) {
+                            ProtobufWire.writeFramedMessage(out, cfgResp)
+                            ProtobufWire.writeFramedMessage(out, actResp)
+                        }
+                    }
                 } else if (fieldNum == 2) { // remote_set_active
                     val resp = ProtobufWire.encodeRemoteSetActive(622)
                     synchronized(out) {
@@ -342,8 +357,6 @@ class AndroidTvController(
                 fallbackLabel = appLabel,
                 allowOpenNewSession = true
             )
-        } else {
-            closeKeyboardSession()
         }
     }
 
@@ -407,14 +420,12 @@ class AndroidTvController(
                 break
             }
         }
-        val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 600L
-        if (recentlyTypedLocally) {
-            imeCounter.updateAndGet { cur -> maxOf(cur, parsedIme) }
-        } else {
-            imeCounter.set(parsedIme)
-        }
+        imeCounter.set(parsedIme)
         if (hasField) {
             fieldCounter.set(parsedField)
+            if (parsedField > 0) {
+                hasConfirmedImeSession = true
+            }
         }
     }
 
@@ -459,6 +470,8 @@ class AndroidTvController(
 
     private fun closeKeyboardSession() {
         trackedTvText = ""
+        tvConfirmedText = ""
+        hasConfirmedImeSession = false
         lastFieldCounter = -1
         lastLocalEditAtMs = 0L
         hasLocalEditsInSession = false
@@ -529,6 +542,8 @@ class AndroidTvController(
         }
 
         fieldCounter.set(counterVal)
+        hasConfirmedImeSession = true
+        tvConfirmedText = text
 
         val prev = _keyboardSession.value
         val wasActive = prev.isActive
@@ -548,6 +563,7 @@ class AndroidTvController(
             isPassword != prev.isPassword -> true
             mappedInputType != prev.inputType -> true
             label != prev.label && !recentlyTypedLocally -> true
+            isPassword && prev.isPassword -> false
             isEchoOfLocalText -> false
             recentlyTypedLocally -> false
             counterVal != lastFieldCounter && text != trackedTvText -> true
@@ -815,16 +831,24 @@ class AndroidTvController(
         if (text.isEmpty()) return
         lastLocalEditAtMs = System.currentTimeMillis()
         hasLocalEditsInSession = true
-        val cursorPos = trackedTvText.length
-        trackedTvText += text
-        val currentIme = imeCounter.getAndIncrement()
+        val prevText = trackedTvText
+        trackedTvText = prevText + text
+
+        if (!hasConfirmedImeSession && !_keyboardSession.value.isActive) {
+            sendStringViaKeyCodes(out, text)
+            return
+        }
+
+        val cursorPos = prevText.length
+        val currentIme = imeCounter.get()
         val currentField = fieldCounter.get().coerceAtLeast(0)
         val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
             start = cursorPos,
             end = cursorPos,
             value = text,
             imeCounter = currentIme,
-            fieldCounter = currentField
+            fieldCounter = currentField,
+            insert = 0
         )
         synchronized(out) {
             try {
@@ -852,29 +876,33 @@ class AndroidTvController(
         if (suffix == 0 && replacement.isEmpty() && replaceEnd > replaceStart) {
             // Pure deletion at the end -> KEYCODE_DEL works reliably across all Android TV apps
             val deleteCount = replaceEnd - replaceStart
-            synchronized(out) {
-                try {
-                    repeat(deleteCount) {
-                        val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
-                        ProtobufWire.writeFramedMessage(out, msg)
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Error sending backspace: ${e.message}")
-                    _connectionState.value = ConnectionState.Disconnected
-                }
+            sendDelKeys(out, deleteCount)
+            return
+        }
+
+        if (!hasConfirmedImeSession && !_keyboardSession.value.isActive) {
+            // Fallback for YouTube / Netflix / custom TV keyboards without RemoteImeService
+            val deleteCount = oldText.length - prefix
+            val addedTail = newText.substring(prefix)
+            if (deleteCount > 0) {
+                sendDelKeys(out, deleteCount)
+            }
+            if (addedTail.isNotEmpty()) {
+                sendStringViaKeyCodes(out, addedTail)
             }
             return
         }
 
         // Pure append or atomic range replacement via RemoteImeBatchEdit [replaceStart, replaceEnd)
-        val currentIme = imeCounter.getAndIncrement()
+        val currentIme = imeCounter.get()
         val currentField = fieldCounter.get().coerceAtLeast(0)
         val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
             start = replaceStart,
             end = replaceEnd,
             value = replacement,
             imeCounter = currentIme,
-            fieldCounter = currentField
+            fieldCounter = currentField,
+            insert = 0
         )
         synchronized(out) {
             try {
@@ -884,6 +912,84 @@ class AndroidTvController(
                 _connectionState.value = ConnectionState.Disconnected
             }
         }
+    }
+
+    private fun sendDelKeys(out: OutputStream, count: Int) {
+        if (count <= 0) return
+        synchronized(out) {
+            try {
+                repeat(count) {
+                    val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
+                    ProtobufWire.writeFramedMessage(out, msg)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error sending backspace: ${e.message}")
+                _connectionState.value = ConnectionState.Disconnected
+            }
+        }
+    }
+
+    private fun sendStringViaKeyCodes(out: OutputStream, text: String) {
+        if (text.isEmpty()) return
+        synchronized(out) {
+            try {
+                for (ch in text) {
+                    val mapping = mapCharToKeyCode(ch) ?: continue
+                    val (keyCode, needsShift) = mapping
+                    if (needsShift) {
+                        ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(KEYCODE_SHIFT_LEFT, direction = 1))
+                    }
+                    ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(keyCode, direction = 3))
+                    if (needsShift) {
+                        ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(KEYCODE_SHIFT_LEFT, direction = 2))
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error sending keycode text: ${e.message}")
+                _connectionState.value = ConnectionState.Disconnected
+            }
+        }
+    }
+
+    internal fun mapCharToKeyCode(ch: Char): Pair<Int, Boolean>? = when (ch) {
+        in 'a'..'z' -> (29 + (ch - 'a')) to false
+        in 'A'..'Z' -> (29 + (ch - 'A')) to true
+        in '0'..'9' -> (7 + (ch - '0')) to false
+        ' ' -> 62 to false          // KEYCODE_SPACE
+        '\n' -> 66 to false         // KEYCODE_ENTER
+        ',' -> 55 to false          // KEYCODE_COMMA
+        '.' -> 56 to false          // KEYCODE_PERIOD
+        '-' -> 69 to false          // KEYCODE_MINUS
+        '_' -> 69 to true
+        '=' -> 70 to false          // KEYCODE_EQUALS
+        '+' -> 81 to false          // KEYCODE_PLUS
+        '/' -> 76 to false          // KEYCODE_SLASH
+        '?' -> 76 to true
+        '@' -> 77 to false          // KEYCODE_AT
+        '\'' -> 75 to false         // KEYCODE_APOSTROPHE
+        '"' -> 75 to true
+        ';' -> 74 to false          // KEYCODE_SEMICOLON
+        ':' -> 74 to true
+        '\\' -> 73 to false         // KEYCODE_BACKSLASH
+        '|' -> 73 to true
+        '[' -> 71 to false          // KEYCODE_LEFT_BRACKET
+        '{' -> 71 to true
+        ']' -> 72 to false          // KEYCODE_RIGHT_BRACKET
+        '}' -> 72 to true
+        '`' -> 68 to false          // KEYCODE_GRAVE
+        '~' -> 68 to true
+        '!' -> 8 to true            // Shift + KEYCODE_1
+        '#' -> 18 to false          // KEYCODE_POUND
+        '$' -> 11 to true           // Shift + KEYCODE_4
+        '%' -> 12 to true           // Shift + KEYCODE_5
+        '^' -> 13 to true           // Shift + KEYCODE_6
+        '&' -> 14 to true           // Shift + KEYCODE_7
+        '*' -> 17 to false          // KEYCODE_STAR
+        '(' -> 16 to true           // Shift + KEYCODE_9
+        ')' -> 7 to true            // Shift + KEYCODE_0
+        '<' -> 55 to true
+        '>' -> 56 to true
+        else -> null
     }
 
     override fun sendBackspace(count: Int) {
@@ -941,6 +1047,10 @@ class AndroidTvController(
         pairingSocket = null
         pairingOut = null
         pairingIn = null
+        hasConfirmedImeSession = false
+        hasRepliedRemoteConfigure = false
+        trackedTvText = ""
+        tvConfirmedText = ""
         scope.cancel()
         _connectionState.value = ConnectionState.Disconnected
         _keyboardSession.value = KeyboardSession(isActive = false)
@@ -948,5 +1058,6 @@ class AndroidTvController(
 
     companion object {
         private const val TAG = "AndroidTvController"
+        private const val KEYCODE_SHIFT_LEFT = 59
     }
 }

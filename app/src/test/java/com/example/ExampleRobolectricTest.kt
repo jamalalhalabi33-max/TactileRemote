@@ -324,18 +324,65 @@ class ExampleRobolectricTest {
         field.set(controller, java.io.ByteArrayOutputStream())
         controller.sendTextEdit("", "abc")
 
-        // TV echoes stale text with incremented counter_field = 2 and lower ime_counter = 1
+        // TV echoes stale text with incremented counter_field = 2 and ime_counter = 1
         controller.handleCommandFrame(statusFrame(2, "a"), java.io.ByteArrayOutputStream())
         assertEquals(initialSession.sessionId, controller.keyboardSession.value.sessionId)
         assertEquals("", controller.keyboardSession.value.initialText)
 
-        // Older RemoteImeBatchEdit echo must not roll imeCounter backward
-        val oldBatch = com.example.tv.ProtobufWire.encodeRemoteImeBatchEdit(0, 0, "a", imeCounter = 0, fieldCounter = 2)
-        controller.handleCommandFrame(oldBatch, java.io.ByteArrayOutputStream())
+        // Authoritative RemoteImeBatchEdit from TV syncs imeCounter & fieldCounter cleanly
+        val tvBatch = com.example.tv.ProtobufWire.encodeRemoteImeBatchEdit(0, 0, "a", imeCounter = 3, fieldCounter = 2)
+        controller.handleCommandFrame(tvBatch, java.io.ByteArrayOutputStream())
         val imeField = com.example.tv.AndroidTvController::class.java.getDeclaredField("imeCounter")
         imeField.isAccessible = true
-        val currentImeCounter = (imeField.get(controller) as java.util.concurrent.atomic.AtomicInteger).get()
-        assertEquals(true, currentImeCounter >= 1)
+        assertEquals(3, (imeField.get(controller) as java.util.concurrent.atomic.AtomicInteger).get())
+
+        // RemoteImeKeyInject without text_field_status must NOT close an active session
+        val emptyKeyInjectBos = java.io.ByteArrayOutputStream()
+        val appInfoBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeStringField(appInfoBos, 10, "Search")
+        com.example.tv.ProtobufWire.writeMessageField(emptyKeyInjectBos, 1, appInfoBos.toByteArray())
+        val frame20Empty = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(frame20Empty, 20, emptyKeyInjectBos.toByteArray())
+        controller.handleCommandFrame(frame20Empty.toByteArray(), java.io.ByteArrayOutputStream())
+        assertEquals(true, controller.keyboardSession.value.isActive)
+
+        controller.disconnect()
+    }
+
+    @Test
+    fun `android TV replies to RemoteConfigure and uses RemoteKeyInject fallback when IME session is inactive`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = com.example.storage.TvStorage(context)
+        val device = com.example.model.TvDevice(
+            id = "atv_192.168.1.62",
+            name = "Google TV",
+            ip = "192.168.1.62",
+            brand = com.example.model.TvBrand.ANDROID_TV
+        )
+        val controller = com.example.tv.AndroidTvController(device, storage)
+
+        // 1. Receiving TV remote_configure (field 1) sends RemoteConfigure + RemoteSetActive reply
+        val tvConfigInner = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeInt32Field(tvConfigInner, 1, 622)
+        val tvConfigFrame = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(tvConfigFrame, 1, tvConfigInner.toByteArray())
+        val handshakeOut = java.io.ByteArrayOutputStream()
+        controller.handleCommandFrame(tvConfigFrame.toByteArray(), handshakeOut)
+        org.junit.Assert.assertTrue(handshakeOut.size() > 0)
+
+        // 2. When keyboardSession is inactive (e.g. YouTube/custom keyboard), typing injects RemoteKeyInject frames
+        val cmdOutField = com.example.tv.AndroidTvController::class.java.getDeclaredField("commandOut")
+        cmdOutField.isAccessible = true
+        val typingOut = java.io.ByteArrayOutputStream()
+        cmdOutField.set(controller, typingOut)
+
+        assertEquals(false, controller.keyboardSession.value.isActive)
+        controller.sendTextEdit("", "Ab 1!")
+        val bytes = typingOut.toByteArray()
+        org.junit.Assert.assertTrue(bytes.isNotEmpty())
+        // First framed payload should be RemoteKeyInject (outer field 10 -> tag 0x52) for SHIFT_LEFT before 'A'
+        val readBack = com.example.tv.ProtobufWire.readFramedMessage(java.io.ByteArrayInputStream(bytes))
+        assertEquals(0x52, readBack[0].toInt() and 0xFF)
 
         controller.disconnect()
     }
