@@ -194,7 +194,7 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `android TV ignores D-pad hover RemoteImeKeyInject, opens on RemoteImeShowRequest, and syncs imeCounter to 0`() {
+    fun `android TV syncs session on RemoteImeKeyInject and RemoteImeShowRequest, syncs imeCounter to 0, and guards frame lengths`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val storage = com.example.storage.TvStorage(context)
         val device = com.example.model.TvDevice(
@@ -214,7 +214,7 @@ class ExampleRobolectricTest {
         com.example.tv.ProtobufWire.writeInt32Field(statusBos, 5, 0x81)
         com.example.tv.ProtobufWire.writeStringField(statusBos, 6, "Wi-Fi Password")
 
-        // 1. RemoteImeKeyInject (field 20) on D-pad hover must NOT activate keyboard before user clicks OK
+        // 1. RemoteImeKeyInject (field 20) syncs keyboard metadata & fieldCounter cleanly
         val keyInjectBos = java.io.ByteArrayOutputStream()
         val appInfoBos = java.io.ByteArrayOutputStream()
         com.example.tv.ProtobufWire.writeStringField(appInfoBos, 10, "Settings")
@@ -225,9 +225,12 @@ class ExampleRobolectricTest {
         com.example.tv.ProtobufWire.writeMessageField(frame20Bos, 20, keyInjectBos.toByteArray())
 
         controller.handleCommandFrame(frame20Bos.toByteArray(), java.io.ByteArrayOutputStream())
-        assertEquals(false, controller.keyboardSession.value.isActive)
+        val injectedSession = controller.keyboardSession.value
+        assertEquals(true, injectedSession.isActive)
+        assertEquals("Wi-Fi Password", injectedSession.label)
+        assertEquals(true, injectedSession.isPassword)
 
-        // 2. Clicking OK fires RemoteImeShowRequest (field 22), activating keyboard session
+        // 2. RemoteImeShowRequest (field 22) keeps session active & synced
         val showOpenBos = java.io.ByteArrayOutputStream()
         com.example.tv.ProtobufWire.writeMessageField(showOpenBos, 2, statusBos.toByteArray())
         val frame22OpenBos = java.io.ByteArrayOutputStream()
@@ -265,6 +268,21 @@ class ExampleRobolectricTest {
         com.example.tv.ProtobufWire.writeMessageField(frame22Bos, 22, showBos.toByteArray())
         controller.handleCommandFrame(frame22Bos.toByteArray(), java.io.ByteArrayOutputStream())
         assertEquals(false, controller.keyboardSession.value.isActive)
+
+        // 6. Truncated length-delimited frame does not crash handleCommandFrame
+        val malformed = byteArrayOf((20 shl 3 or 2).toByte(), 50, 1, 2)
+        controller.handleCommandFrame(malformed, java.io.ByteArrayOutputStream())
+
+        // 7. Oversized protobuf frame length throws IOException instead of OOM
+        val hugeLenBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeVarint(hugeLenBos, 20_000_000L)
+        var threwIo = false
+        try {
+            com.example.tv.ProtobufWire.readFramedMessage(java.io.ByteArrayInputStream(hugeLenBos.toByteArray()))
+        } catch (_: java.io.IOException) {
+            threwIo = true
+        }
+        assertEquals(true, threwIo)
 
         controller.disconnect()
     }

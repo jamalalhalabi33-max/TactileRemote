@@ -101,10 +101,18 @@ fun TactileScreen(
     var showDevicesSheet by remember { mutableStateOf(false) }
     var showKeyboardPopup by remember { mutableStateOf(false) }
 
-    LaunchedEffect(keyboardSession.isActive, showDevicesSheet) {
-        if (!keyboardSession.isActive || showDevicesSheet) {
+    LaunchedEffect(showDevicesSheet) {
+        if (showDevicesSheet) {
             showKeyboardPopup = false
         }
+    }
+
+    var prevSessionActive by remember { mutableStateOf(keyboardSession.isActive) }
+    LaunchedEffect(keyboardSession.isActive) {
+        if (prevSessionActive && !keyboardSession.isActive) {
+            showKeyboardPopup = false
+        }
+        prevSessionActive = keyboardSession.isActive
     }
 
     // LG Magic Remote mouse/touchpad mode toggle
@@ -203,7 +211,7 @@ fun TactileScreen(
         val lowerBlockHeight = (availableHeight * 0.28f).coerceIn(150.dp, 230.dp)
         val dpadDiameter = (screenWidth - 32.dp).coerceAtMost(availableHeight * 0.54f).coerceAtLeast(240.dp)
 
-        val showKeyboardButton = keyboardSession.isActive && !showKeyboardPopup && !showDevicesSheet
+        val showKeyboardButton = !showKeyboardPopup && !showDevicesSheet
 
         Column(
             modifier = Modifier
@@ -415,7 +423,7 @@ fun TactileScreen(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(
-                        top = statusBarPadding + 28.dp + 42.dp + 12.dp,
+                        top = statusBarPadding + 28.dp + 44.dp + 10.dp,
                         end = 20.dp
                     )
                     .graphicsLayer {

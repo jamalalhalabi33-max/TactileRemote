@@ -46,6 +46,7 @@ class TvDiscoveryManager(private val context: Context) {
     private var scanJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+    private val nsdLock = Any()
     private val resolveMutex = Mutex()
     private val resolveQueue = Channel<NsdServiceInfo>(capacity = 64)
 
@@ -97,12 +98,14 @@ class TvDiscoveryManager(private val context: Context) {
 
     private fun stopScanningInternal() {
         val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
-        nsdDiscoveryListener?.let {
-            try {
-                nsdManager?.stopServiceDiscovery(it)
-            } catch (_: Exception) {}
+        synchronized(nsdLock) {
+            nsdDiscoveryListener?.let {
+                try {
+                    nsdManager?.stopServiceDiscovery(it)
+                } catch (_: Exception) {}
+            }
+            nsdDiscoveryListener = null
         }
-        nsdDiscoveryListener = null
 
         try {
             if (multicastLock?.isHeld == true) {
@@ -322,11 +325,12 @@ class TvDiscoveryManager(private val context: Context) {
     private suspend fun fetchFriendlyNameFromXml(url: String): String? = withContext(Dispatchers.IO) {
         try {
             val req = Request.Builder().url(url).build()
-            val resp = httpClient.newCall(req).execute()
-            val body = resp.body?.string() ?: return@withContext null
-            if (body.contains("<friendlyName>", ignoreCase = true)) {
-                val raw = body.substringAfter("<friendlyName>").substringBefore("</friendlyName>").trim()
-                return@withContext decodeDeviceName(raw)
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: return@withContext null
+                if (body.contains("<friendlyName>", ignoreCase = true)) {
+                    val raw = body.substringAfter("<friendlyName>").substringBefore("</friendlyName>").trim()
+                    return@withContext decodeDeviceName(raw)
+                }
             }
         } catch (_: Exception) {}
         null
@@ -334,32 +338,40 @@ class TvDiscoveryManager(private val context: Context) {
 
     private fun runNsdDiscovery() {
         val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
-        nsdDiscoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {
-                Log.d(TAG, "mDNS Discovery started for $regType")
+        synchronized(nsdLock) {
+            nsdDiscoveryListener?.let { old ->
+                try {
+                    nsdManager.stopServiceDiscovery(old)
+                } catch (_: Exception) {}
             }
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    Log.d(TAG, "mDNS Discovery started for $regType")
+                }
 
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                Log.d(TAG, "mDNS Service found: ${serviceInfo.serviceName}")
-                resolveQueue.trySend(serviceInfo)
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    Log.d(TAG, "mDNS Service found: ${serviceInfo.serviceName}")
+                    resolveQueue.trySend(serviceInfo)
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Log.w(TAG, "Nsd startDiscovery failed: $errorCode")
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             }
-
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.w(TAG, "Nsd startDiscovery failed: $errorCode")
+            nsdDiscoveryListener = listener
+            try {
+                nsdManager.discoverServices(
+                    "_androidtvremote2._tcp",
+                    NsdManager.PROTOCOL_DNS_SD,
+                    listener
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Nsd discoverServices failed", e)
             }
-
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-        }
-        try {
-            nsdManager.discoverServices(
-                "_androidtvremote2._tcp",
-                NsdManager.PROTOCOL_DNS_SD,
-                nsdDiscoveryListener
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Nsd discoverServices failed", e)
         }
     }
 

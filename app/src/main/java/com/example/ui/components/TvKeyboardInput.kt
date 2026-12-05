@@ -134,32 +134,41 @@ fun TvKeyboardInput(
     var passwordVisible by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
-    // Synchronize initialText only when a new TV input session starts; keep user's text if reopened
-    LaunchedEffect(visible, session.sessionId, session.isActive) {
-        if (!session.isActive) {
+    // Synchronize initialText only when a new TV input session starts; keep user's text if reopened or opened manually
+    LaunchedEffect(visible, session.sessionId) {
+        if (visible) {
+            isSubmitting = false
+            val isManualToActiveHandoff = lastInitializedSessionId == 0L &&
+                hasUserEdited &&
+                textValue.text.isNotEmpty() &&
+                (session.initialText.isEmpty() || textValue.text.startsWith(session.initialText))
+            if (lastInitializedSessionId != session.sessionId) {
+                lastInitializedSessionId = session.sessionId
+                if (!isManualToActiveHandoff) {
+                    val initial = session.initialText
+                    textValue = TextFieldValue(
+                        text = initial,
+                        selection = TextRange(initial.length)
+                    )
+                    hasUserEdited = false
+                    passwordVisible = false
+                }
+            }
+        } else {
+            keyboardController?.hide()
+        }
+    }
+
+    var prevSessionActive by remember { mutableStateOf(session.isActive) }
+    LaunchedEffect(session.isActive) {
+        if (prevSessionActive && !session.isActive && !visible) {
             lastInitializedSessionId = null
             textValue = TextFieldValue("")
             hasUserEdited = false
             passwordVisible = false
             isSubmitting = false
-            keyboardController?.hide()
-            return@LaunchedEffect
         }
-        if (visible) {
-            isSubmitting = false
-            if (lastInitializedSessionId != session.sessionId) {
-                lastInitializedSessionId = session.sessionId
-                val initial = session.initialText
-                textValue = TextFieldValue(
-                    text = initial,
-                    selection = TextRange(initial.length)
-                )
-                hasUserEdited = false
-                passwordVisible = false
-            }
-        } else {
-            keyboardController?.hide()
-        }
+        prevSessionActive = session.isActive
     }
 
     // Only accept late initialText hydration before user has touched the field in this session
@@ -184,6 +193,10 @@ fun TvKeyboardInput(
         isSubmitting = true
         TactileHaptics.okClick(view)
         remoteManager.sendEnter()
+        textValue = TextFieldValue("")
+        hasUserEdited = false
+        lastInitializedSessionId = null
+        passwordVisible = false
         keyboardController?.hide()
         onDismiss()
     }
@@ -413,6 +426,18 @@ fun TvKeyboardInput(
                         .clip(wellShape)
                         .background(wellBg)
                         .border(1.5.dp, AccentBlue.copy(alpha = 0.80f), wellShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {
+                                try {
+                                    focusRequester.requestFocus()
+                                } catch (_: Exception) {}
+                                keyboardController?.show()
+                                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                            }
+                        )
                         .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -439,9 +464,9 @@ fun TvKeyboardInput(
                         }
 
                         // Auto-focus & pop up soft keyboard whenever the popup becomes visible
-                        LaunchedEffect(visible, session.sessionId) {
+                        LaunchedEffect(visible) {
                             if (visible) {
-                                delay(40)
+                                delay(50)
                                 try {
                                     focusRequester.requestFocus()
                                 } catch (_: Exception) {}

@@ -182,8 +182,11 @@ class AndroidTvController(
             } catch (e: Exception) {
                 if (isActive && !isDisposed && socketRef === commandSocket) {
                     Log.w(TAG, "Command stream closed: ${e.message}")
+                    commandSocket = null
+                    commandOut = null
+                    commandIn = null
                     _connectionState.value = ConnectionState.Disconnected
-                    _keyboardSession.value = KeyboardSession(isActive = false)
+                    closeKeyboardSession()
                 }
             } finally {
                 try {
@@ -224,6 +227,10 @@ class AndroidTvController(
                     len = len or ((b and 0x7F) shl shift)
                     if (b and 0x80 == 0) break
                     shift += 7
+                }
+
+                if (len < 0 || i + len > frame.size) {
+                    break
                 }
 
                 if (fieldNum == 1) { // remote_configure
@@ -326,14 +333,14 @@ class AndroidTvController(
         }
 
         if (statusBytes != null) {
-            // RemoteImeKeyInject (field 20) fires on D-pad focus / app switches even before
-            // clicking OK to open a cursor. Never start a new keyboard session from it; only
-            // sync or close an already-open session (e.g. negative selection when leaving a field).
+            // Sync active fieldCounter, label, and initialText from RemoteImeKeyInject (field 20) as well
+            // as RemoteImeShowRequest (field 22), since many Android TV builds/apps only emit field 20.
+            // Negative start/end still closes the session via parseTextFieldStatus.
             parseTextFieldStatus(
                 data = statusBytes,
                 isOpen = true,
                 fallbackLabel = appLabel,
-                allowOpenNewSession = false
+                allowOpenNewSession = true
             )
         } else {
             closeKeyboardSession()
@@ -824,6 +831,7 @@ class AndroidTvController(
                 ProtobufWire.writeFramedMessage(out, batchEdit)
             } catch (e: Exception) {
                 Log.w(TAG, "Error sending IME text: ${e.message}")
+                _connectionState.value = ConnectionState.Disconnected
             }
         }
     }
@@ -852,6 +860,7 @@ class AndroidTvController(
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Error sending backspace: ${e.message}")
+                    _connectionState.value = ConnectionState.Disconnected
                 }
             }
             return
@@ -872,6 +881,7 @@ class AndroidTvController(
                 ProtobufWire.writeFramedMessage(out, batchEdit)
             } catch (e: Exception) {
                 Log.w(TAG, "Error sending IME batch edit: ${e.message}")
+                _connectionState.value = ConnectionState.Disconnected
             }
         }
     }
@@ -894,12 +904,14 @@ class AndroidTvController(
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Error sending backspace: ${e.message}")
+                _connectionState.value = ConnectionState.Disconnected
             }
         }
     }
 
     override fun sendEnter() {
         val out = commandOut ?: return
+        hasLocalEditsInSession = false
         // KEYCODE_ENTER = 66
         val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 66, direction = 3)
         synchronized(out) {
@@ -907,6 +919,7 @@ class AndroidTvController(
                 ProtobufWire.writeFramedMessage(out, msg)
             } catch (e: Exception) {
                 Log.w(TAG, "Error sending enter: ${e.message}")
+                _connectionState.value = ConnectionState.Disconnected
             }
         }
     }

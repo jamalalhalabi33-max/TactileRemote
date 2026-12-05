@@ -715,6 +715,7 @@ class LgWebOsController(
 
     override fun sendEnter() {
         if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
+        hasLocalEditsInSession = false
         enqueueImeOps(listOf(PendingImeOp.SendEnter))
     }
 

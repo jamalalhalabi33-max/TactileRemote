@@ -236,7 +236,11 @@ object ProtobufWire {
     }
 
     fun readFramedMessage(input: InputStream): ByteArray {
-        val len = readVarint(input).toInt()
+        val lenLong = readVarint(input)
+        if (lenLong < 0L || lenLong > 10_485_760L) {
+            throw java.io.IOException("Invalid protobuf frame length: $lenLong")
+        }
+        val len = lenLong.toInt()
         val buf = ByteArray(len)
         var offset = 0
         while (offset < len) {
