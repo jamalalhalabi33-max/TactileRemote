@@ -9,8 +9,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.TvBrand
 import com.example.model.TvDevice
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,9 +29,9 @@ class TvStorage(private val context: Context) {
     private val keyAtvKey = stringPreferencesKey("atv_client_key_der")
     private val keyIsDarkTheme = booleanPreferencesKey("manual_is_dark_theme")
 
-    val isDarkThemeFlow: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[keyIsDarkTheme] ?: true
-    }
+    val isDarkThemeFlow: Flow<Boolean> = context.dataStore.data
+        .map { preferences -> preferences[keyIsDarkTheme] ?: true }
+        .distinctUntilChanged()
 
     suspend fun setDarkTheme(isDark: Boolean) {
         context.dataStore.edit { preferences ->
@@ -36,18 +39,21 @@ class TvStorage(private val context: Context) {
         }
     }
 
-    val savedDevicesFlow: Flow<List<TvDevice>> = context.dataStore.data.map { preferences ->
-        val jsonStr = preferences[keySavedDevices] ?: "[]"
-        val keyMap = parseStringMap(preferences[keyLgClientKeys])
-        val portMap = parseIntMap(preferences[keyLgPorts])
-        parseDevices(jsonStr).map { dev ->
-            enrichFromMaps(dev, keyMap, portMap)
+    val savedDevicesFlow: Flow<List<TvDevice>> = context.dataStore.data
+        .map { preferences ->
+            val jsonStr = preferences[keySavedDevices] ?: "[]"
+            val keyMap = parseStringMap(preferences[keyLgClientKeys])
+            val portMap = parseIntMap(preferences[keyLgPorts])
+            parseDevices(jsonStr).map { dev ->
+                enrichFromMaps(dev, keyMap, portMap)
+            }
         }
-    }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
 
-    val lastUsedDeviceIdFlow: Flow<String?> = context.dataStore.data.map { preferences ->
-        preferences[keyLastUsedId]
-    }
+    val lastUsedDeviceIdFlow: Flow<String?> = context.dataStore.data
+        .map { preferences -> preferences[keyLastUsedId] }
+        .distinctUntilChanged()
 
     suspend fun getLastUsedDevice(): TvDevice? {
         val devices = savedDevicesFlow.first().filterNot { com.example.discovery.NetworkUtils.isSelfIp(it.ip) }

@@ -7,6 +7,7 @@ enum class Key {
     RIGHT,
     OK,
     BACK,
+    HOME,
     VOLUME_UP,
     VOLUME_DOWN,
     MUTE

@@ -5,14 +5,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,11 +57,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -101,6 +101,12 @@ import com.example.ui.theme.StatusConnected
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val NON_ALNUM_REGEX = Regex("[^a-z0-9]")
+private val SHEET_CORNER_SHAPE = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
+private val ROW_CORNER_SHAPE = RoundedCornerShape(18.dp)
+private val ICON_CORNER_SHAPE = RoundedCornerShape(12.dp)
+private val SKELETON_BAR_SHAPE = RoundedCornerShape(4.dp)
+
 @Composable
 fun DevicesSheet(
     visible: Boolean,
@@ -133,15 +139,39 @@ fun DevicesSheet(
     var renameText by remember { mutableStateOf("") }
 
     var userSelectedDeviceId by remember { mutableStateOf<String?>(null) }
+    val sheetProgress = remember { Animatable(0f) }
 
     LaunchedEffect(visible) {
         if (visible) {
             isScanning = true
             scanTimeExpired = false
+            // Complete 1 composition/layout frame offscreen (progress == 0f) so the opening spring never skips Frame 0
+            withFrameNanos { }
+            val animJob = launch {
+                sheetProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = 460f,
+                        visibilityThreshold = 0.001f
+                    )
+                )
+            }
+            // Start network discovery right as the slide finishes so discovery updates don't contend with slide frames
+            delay(220)
             discoveryManager.startScanning(scope)
-            delay(8000)
+            animJob.join()
+            delay(7800)
             scanTimeExpired = true
             isScanning = false
+        } else {
+            discoveryManager.stopScanning()
+            if (sheetProgress.value > 0f) {
+                sheetProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing)
+                )
+            }
         }
     }
 
@@ -168,7 +198,7 @@ fun DevicesSheet(
             .replace("_androidtvremote2", "")
             .replace("._tcp", "")
             .replace(".local", "")
-            .replace(Regex("[^a-z0-9]"), "")
+            .replace(NON_ALNUM_REGEX, "")
             .trim()
 
         for (candidate in cleanSaved + cleanDiscovered) {
@@ -227,46 +257,50 @@ fun DevicesSheet(
         result
     }
 
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(240)),
-        exit = fadeOut(tween(200))
-    ) {
+    val savedIds = remember(savedDevices) {
+        savedDevices.mapTo(HashSet(savedDevices.size)) { it.id }
+    }
+    val isSheetMounted by remember {
+        derivedStateOf { sheetProgress.value > 0.001f }
+    }
+
+    if (visible || isSheetMounted) {
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.65f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                ),
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.BottomCenter
         ) {
+            // 1. Dedicated GPU-alpha backdrop scrim (zero full-screen offscreen layer on the sheet)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 0.65f * sheetProgress.value }
+                    .background(Color.Black)
+                    .clickable(
+                        enabled = visible,
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
+                    )
+            )
+
+            // 2. Opaque GPU-translated sheet card (zero recomposition/layout work per frame)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(0.80f)
+                    .graphicsLayer {
+                        translationY = (1f - sheetProgress.value) * size.height
+                    }
+                    .clip(SHEET_CORNER_SHAPE)
+                    .background(if (isDark) DarkSurface else LightSurface)
+                    .then(
+                        if (isDark) Modifier.border(1.dp, DarkBorder, SHEET_CORNER_SHAPE)
+                        else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), SHEET_CORNER_SHAPE)
+                    )
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = {}
-                    )
-                    .clip(RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp))
-                    .background(if (isDark) DarkSurface else LightSurface)
-                    .then(
-                        if (isDark) Modifier.border(1.dp, DarkBorder, RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp))
-                        else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp))
-                    )
-                    .animateEnterExit(
-                        enter = slideInVertically(
-                            initialOffsetY = { it },
-                            animationSpec = tween(280, easing = FastOutSlowInEasing)
-                        ),
-                        exit = slideOutVertically(
-                            targetOffsetY = { it },
-                            animationSpec = tween(220, easing = FastOutSlowInEasing)
-                        )
                     )
                     .navigationBarsPadding()
                     .imePadding()
@@ -348,9 +382,22 @@ fun DevicesSheet(
                     Spacer(modifier = Modifier.height(14.dp))
 
                     if (allDevices.isEmpty() && isScanning) {
+                        val skeletonTransition = rememberInfiniteTransition(label = "skeleton")
+                        val skeletonAlpha by skeletonTransition.animateFloat(
+                            initialValue = 0.2f,
+                            targetValue = 0.5f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(800, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "skeletonAlpha"
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             repeat(3) {
-                                SkeletonRow(isDark = isDark)
+                                SkeletonRow(
+                                    isDark = isDark,
+                                    alphaProvider = { skeletonAlpha }
+                                )
                             }
                         }
                     } else if (allDevices.isEmpty() && scanTimeExpired) {
@@ -374,9 +421,13 @@ fun DevicesSheet(
                                 .weight(1f),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(allDevices, key = { it.id }) { device ->
+                            items(
+                                items = allDevices,
+                                key = { it.id },
+                                contentType = { "device_row" }
+                            ) { device ->
                                 val isSelected = currentDevice?.id == device.id
-                                val isSaved = savedDevices.any { it.id == device.id }
+                                val isSaved = device.id in savedIds
                                 DeviceRow(
                                     device = device,
                                     isPinned = device.id == lastUsedId,
@@ -402,7 +453,7 @@ fun DevicesSheet(
                                     onSubmitPairing = { code -> remoteManager.submitPairingCode(code) }
                                 )
                             }
-                            item {
+                            item(key = "manual_ip_toggle", contentType = "manual_ip_toggle") {
                                 Spacer(modifier = Modifier.height(8.dp))
                                 TextButton(
                                     onClick = { showManualIpInput = !showManualIpInput },
@@ -602,8 +653,8 @@ private fun DeviceRow(
     val isError = isSelected && connectionState is ConnectionState.Error
 
     val shakeOffset = remember { Animatable(0f) }
-    LaunchedEffect(connectionState) {
-        if (connectionState is ConnectionState.Error) {
+    LaunchedEffect(isError) {
+        if (isError) {
             shakeOffset.animateTo(10f, tween(50))
             shakeOffset.animateTo(-10f, tween(50))
             shakeOffset.animateTo(10f, tween(50))
@@ -620,11 +671,11 @@ private fun DeviceRow(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer { translationX = shakeOffset.value }
-            .clip(RoundedCornerShape(18.dp))
+            .clip(ROW_CORNER_SHAPE)
             .background(rowBg)
             .then(
-                if (isDark) Modifier.border(1.dp, DarkBorder, RoundedCornerShape(18.dp))
-                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                if (isDark) Modifier.border(1.dp, DarkBorder, ROW_CORNER_SHAPE)
+                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), ROW_CORNER_SHAPE)
             )
             .combinedClickable(
                 onClick = onSelect,
@@ -646,7 +697,7 @@ private fun DeviceRow(
             Box(
                 modifier = Modifier
                     .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(ICON_CORNER_SHAPE)
                     .background(
                         if (device.brand == TvBrand.LG_WEBOS) Color(0xFFA50034)
                         else AccentBlue
@@ -929,28 +980,21 @@ private fun CheckItem(text: String, textColor: Color) {
 }
 
 @Composable
-private fun SkeletonRow(isDark: Boolean) {
-    val transition = rememberInfiniteTransition(label = "skeleton")
-    val alpha by transition.animateFloat(
-        initialValue = 0.2f,
-        targetValue = 0.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "skeletonAlpha"
-    )
+private fun SkeletonRow(
+    isDark: Boolean,
+    alphaProvider: () -> Float
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(72.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(ROW_CORNER_SHAPE)
             .background(
                 if (isDark) DarkSurface else LightButtonBase
             )
             .then(
-                if (isDark) Modifier.border(1.dp, DarkBorder, RoundedCornerShape(18.dp))
-                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                if (isDark) Modifier.border(1.dp, DarkBorder, ROW_CORNER_SHAPE)
+                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), ROW_CORNER_SHAPE)
             )
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -958,22 +1002,25 @@ private fun SkeletonRow(isDark: Boolean) {
         Box(
             modifier = Modifier
                 .size(44.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color.Gray.copy(alpha = alpha))
+                .graphicsLayer { alpha = alphaProvider() }
+                .clip(ICON_CORNER_SHAPE)
+                .background(Color.Gray)
         )
         Spacer(modifier = Modifier.width(14.dp))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(
                 modifier = Modifier
                     .size(width = 140.dp, height = 14.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Gray.copy(alpha = alpha))
+                    .graphicsLayer { alpha = alphaProvider() }
+                    .clip(SKELETON_BAR_SHAPE)
+                    .background(Color.Gray)
             )
             Box(
                 modifier = Modifier
                     .size(width = 80.dp, height = 10.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Gray.copy(alpha = alpha))
+                    .graphicsLayer { alpha = alphaProvider() }
+                    .clip(SKELETON_BAR_SHAPE)
+                    .background(Color.Gray)
             )
         }
     }
@@ -1006,7 +1053,8 @@ private fun ScanningPulseIndicator() {
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
+                this.alpha = alpha
             }
-            .border(2.dp, AccentBlue.copy(alpha = alpha), CircleShape)
+            .border(2.dp, AccentBlue, CircleShape)
     )
 }

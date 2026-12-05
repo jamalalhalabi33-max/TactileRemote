@@ -53,7 +53,7 @@ class TactileProtocolTest {
         assertEquals(Key.RIGHT, hitTest(280f, center, diameter))
     }
 
-    // 2. LG pointer-frame formatting
+    // 2. LG pointer-frame formatting & Android TV HOME key encoding
     @Test
     fun testLgPointerFrameFormatting() {
         val keys = listOf(
@@ -62,7 +62,8 @@ class TactileProtocolTest {
             Key.LEFT to "LEFT",
             Key.RIGHT to "RIGHT",
             Key.OK to "ENTER",
-            Key.BACK to "BACK"
+            Key.BACK to "BACK",
+            Key.HOME to "HOME"
         )
         for ((key, expectedName) in keys) {
             val btnName = when (key) {
@@ -72,11 +73,17 @@ class TactileProtocolTest {
                 Key.RIGHT -> "RIGHT"
                 Key.OK -> "ENTER"
                 Key.BACK -> "BACK"
+                Key.HOME -> "HOME"
                 else -> "ENTER"
             }
             val frame = "type:button\nname:$btnName\n\n"
             assertEquals("type:button\nname:$expectedName\n\n", frame)
         }
+
+        // Android TV HOME (KEYCODE_HOME = 3) distinct from BACK (KEYCODE_BACK = 4)
+        val homeFrame = ProtobufWire.encodeRemoteKeyInject(3, direction = 3)
+        val backFrame = ProtobufWire.encodeRemoteKeyInject(4, direction = 3)
+        assertFalse(homeFrame.contentEquals(backFrame))
     }
 
     // 3. LG Magic Remote pointer move and click frames
@@ -271,15 +278,32 @@ class TactileProtocolTest {
         assertEquals("192.168.1.100", list[0].ip)
     }
 
-    // 11. Remote Configure & IME Batch Edit Encoding
+    // 11. Remote Configure, OK Long Press & IME Batch Edit Encoding
     @Test
     fun testRemoteImeAndConfigureEncoding() {
         val cfgBytes = ProtobufWire.encodeRemoteConfigure("Tactile", "Android")
         assertTrue(cfgBytes.isNotEmpty())
         val activeBytes = ProtobufWire.encodeRemoteSetActive(622)
         assertTrue(activeBytes.isNotEmpty())
-        val imeBytes = ProtobufWire.encodeRemoteImeBatchEdit("hello world", 1, 1)
+        val imeBytes = ProtobufWire.encodeRemoteImeBatchEdit(start = 2, end = 5, value = "xyz", imeCounter = 3, fieldCounter = 4)
         assertTrue(imeBytes.isNotEmpty())
+        // Outer field 21 tag = (21 shl 3) or 2 = 0xAA 0x01
+        assertEquals(0xAA, imeBytes[0].toInt() and 0xFF)
+        assertEquals(0x01, imeBytes[1].toInt() and 0xFF)
+
+        // OK long press: START_LONG (1) and END_LONG (2) distinct from SHORT (3)
+        val okStartLong = ProtobufWire.encodeRemoteKeyInject(23, direction = 1)
+        val okEndLong = ProtobufWire.encodeRemoteKeyInject(23, direction = 2)
+        val okShort = ProtobufWire.encodeRemoteKeyInject(23, direction = 3)
+        assertFalse(okStartLong.contentEquals(okShort))
+        assertFalse(okEndLong.contentEquals(okShort))
+        assertFalse(okStartLong.contentEquals(okEndLong))
+
+        // Real-time edit diff helpers
+        val prefix = com.example.tv.TvController.commonPrefixLength("hello world", "hello there")
+        assertEquals(6, prefix)
+        val suffix = com.example.tv.TvController.commonSuffixLength("hello world", "hello wold", prefixLen = 8)
+        assertEquals(2, suffix)
     }
 
     // 12. Device Name Percent Decoding

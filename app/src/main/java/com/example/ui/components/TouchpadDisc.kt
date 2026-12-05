@@ -69,10 +69,28 @@ fun TouchpadDisc(
     var touchPos by remember { mutableStateOf<Offset?>(null) }
     val glowAlpha = remember { Animatable(0f) }
 
-    val outerRingBrush = if (!isDark) {
-        Brush.verticalGradient(listOf(LightDpadRingTop, LightDpadRingBottom))
-    } else {
-        SolidColor(MaterialTheme.colorScheme.surface)
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val outerRingBrush = remember(isDark, surfaceColor) {
+        if (!isDark) {
+            Brush.verticalGradient(listOf(LightDpadRingTop, LightDpadRingBottom))
+        } else {
+            SolidColor(surfaceColor)
+        }
+    }
+    val borderBrush = remember(isDark) {
+        if (isDark) {
+            Brush.sweepGradient(
+                listOf(
+                    AccentBlue.copy(alpha = 0.5f),
+                    DarkBorder,
+                    AccentBlue.copy(alpha = 0.3f),
+                    DarkBorder,
+                    AccentBlue.copy(alpha = 0.5f)
+                )
+            )
+        } else {
+            SolidColor(Color.White.copy(alpha = 0.15f))
+        }
     }
 
     Box(
@@ -92,19 +110,7 @@ fun TouchpadDisc(
             .background(outerRingBrush)
             .border(
                 width = 1.5.dp,
-                brush = if (isDark) {
-                    Brush.sweepGradient(
-                        listOf(
-                            AccentBlue.copy(alpha = 0.5f),
-                            DarkBorder,
-                            AccentBlue.copy(alpha = 0.3f),
-                            DarkBorder,
-                            AccentBlue.copy(alpha = 0.5f)
-                        )
-                    )
-                } else {
-                    SolidColor(Color.White.copy(alpha = 0.15f))
-                },
+                brush = borderBrush,
                 shape = CircleShape
             )
             .testTag("touchpad_disc")
@@ -183,23 +189,24 @@ fun TouchpadDisc(
             },
         contentAlignment = Alignment.Center
     ) {
-        // Visual finger tracking glow inside circular surface
-        val pos = touchPos
-        if (pos != null && glowAlpha.value > 0f) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            AccentBlue.copy(alpha = glowAlpha.value),
-                            AccentBlue.copy(alpha = 0f)
-                        ),
-                        center = pos,
-                        radius = 48.dp.toPx()
+        // Visual finger tracking glow inside circular surface (Draw phase only - zero recompositions)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val pos = touchPos ?: return@Canvas
+            val alpha = glowAlpha.value
+            if (alpha <= 0f) return@Canvas
+            val glowRadius = 48.dp.toPx()
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        AccentBlue.copy(alpha = alpha),
+                        AccentBlue.copy(alpha = 0f)
                     ),
-                    radius = 48.dp.toPx(),
-                    center = pos
-                )
-            }
+                    center = pos,
+                    radius = glowRadius
+                ),
+                radius = glowRadius,
+                center = pos
+            )
         }
 
         // Center ambient pointer icon and label

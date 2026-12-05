@@ -96,12 +96,29 @@ object ProtobufWire {
         return msgBos.toByteArray()
     }
 
-    fun encodeRemoteImeBatchEdit(text: String, imeCounter: Int = 1, fieldCounter: Int = 1): ByteArray {
-        val paramVal = (text.length - 1).coerceAtLeast(0)
+    fun encodeRemoteImeBatchEdit(
+        text: String,
+        imeCounter: Int = 1,
+        fieldCounter: Int = 1
+    ): ByteArray = encodeRemoteImeBatchEdit(
+        start = 0,
+        end = 0,
+        value = text,
+        imeCounter = imeCounter,
+        fieldCounter = fieldCounter
+    )
+
+    fun encodeRemoteImeBatchEdit(
+        start: Int,
+        end: Int,
+        value: String,
+        imeCounter: Int = 1,
+        fieldCounter: Int = 1
+    ): ByteArray {
         val imeObjBos = ByteArrayOutputStream()
-        writeInt32Field(imeObjBos, 1, paramVal) // start = 1
-        writeInt32Field(imeObjBos, 2, paramVal) // end = 2
-        writeStringField(imeObjBos, 3, text)     // value = 3
+        writeInt32Field(imeObjBos, 1, start.coerceAtLeast(0)) // start = 1
+        writeInt32Field(imeObjBos, 2, end.coerceAtLeast(0))   // end = 2
+        writeStringField(imeObjBos, 3, value)                 // value = 3
         val editInfoBos = ByteArrayOutputStream()
         writeInt32Field(editInfoBos, 1, 1) // insert = 1
         writeMessageField(editInfoBos, 2, imeObjBos.toByteArray()) // text_field_status = 2

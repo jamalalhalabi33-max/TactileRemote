@@ -120,4 +120,113 @@ class ExampleRobolectricTest {
         storage.removeDevice("lg_192.168.1.50")
         storage.removeDevice("atv_192.168.1.60")
     }
+
+    @Test
+    fun `lg webOS handleImePayload opens immediately on empty field, ignores partial ack, and closes cleanly`() {
+        val device = com.example.model.TvDevice(
+            id = "lg_192.168.1.50",
+            name = "LG OLED",
+            ip = "192.168.1.50",
+            brand = com.example.model.TvBrand.LG_WEBOS
+        )
+        val controller = com.example.tv.LgWebOsController(device, onClientKeyUpdated = {})
+
+        // 1. Opening an empty search box immediately activates popup before user types anything
+        controller.handleImePayload(
+            org.json.JSONObject(
+                """{"currentWidget":{"focus":true,"value":"","contentType":"search","hiddenText":false,"surroundingTextLength":4}}"""
+            )
+        )
+        val openSession = controller.keyboardSession.value
+        assertEquals(true, openSession.isActive)
+        assertEquals(com.example.model.KeyboardInputType.SEARCH, openSession.inputType)
+        assertEquals(4, openSession.existingTextLength)
+        assertEquals(false, openSession.isPassword)
+
+        // 2. Partial subscribe/ack payload without focus signal must NOT close active keyboard session
+        controller.handleImePayload(org.json.JSONObject("""{"subscribed":true}"""))
+        assertEquals(true, controller.keyboardSession.value.isActive)
+        assertEquals(openSession.sessionId, controller.keyboardSession.value.sessionId)
+
+        // 3. Password field detected properly
+        controller.handleImePayload(
+            org.json.JSONObject(
+                """{"focusChanged":true,"currentWidget":{"focus":true,"value":"","hiddenText":true}}"""
+            )
+        )
+        val pwdSession = controller.keyboardSession.value
+        assertEquals(true, pwdSession.isActive)
+        assertEquals(true, pwdSession.isPassword)
+        assertEquals(true, pwdSession.sessionId > openSession.sessionId)
+
+        // 4. Losing focus closes the popup
+        controller.handleImePayload(org.json.JSONObject("""{"currentWidget":{"focus":false}}"""))
+        assertEquals(false, controller.keyboardSession.value.isActive)
+        controller.disconnect()
+    }
+
+    @Test
+    fun `android TV parses empty focus open and closes on negative selection or empty show request`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = com.example.storage.TvStorage(context)
+        val device = com.example.model.TvDevice(
+            id = "atv_192.168.1.60",
+            name = "Google TV",
+            ip = "192.168.1.60",
+            brand = com.example.model.TvBrand.ANDROID_TV
+        )
+        val controller = com.example.tv.AndroidTvController(device, storage)
+
+        // Build RemoteTextFieldStatus (counter=2, value="", start=0, end=0, inputType=1|0x80 password, label="Password")
+        val statusBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeInt32Field(statusBos, 1, 2)
+        com.example.tv.ProtobufWire.writeStringField(statusBos, 2, "")
+        com.example.tv.ProtobufWire.writeInt32Field(statusBos, 3, 0)
+        com.example.tv.ProtobufWire.writeInt32Field(statusBos, 4, 0)
+        com.example.tv.ProtobufWire.writeInt32Field(statusBos, 5, 0x81)
+        com.example.tv.ProtobufWire.writeStringField(statusBos, 6, "Wi-Fi Password")
+
+        // Wrap in RemoteImeKeyInject (field 20): app_info + text_field_status(2)
+        val keyInjectBos = java.io.ByteArrayOutputStream()
+        val appInfoBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeStringField(appInfoBos, 10, "Settings")
+        com.example.tv.ProtobufWire.writeMessageField(keyInjectBos, 1, appInfoBos.toByteArray())
+        com.example.tv.ProtobufWire.writeMessageField(keyInjectBos, 2, statusBos.toByteArray())
+
+        val frame20Bos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(frame20Bos, 20, keyInjectBos.toByteArray())
+
+        controller.handleCommandFrame(frame20Bos.toByteArray(), java.io.ByteArrayOutputStream())
+        val session = controller.keyboardSession.value
+        assertEquals(true, session.isActive)
+        assertEquals("Wi-Fi Password", session.label)
+        assertEquals(true, session.isPassword)
+
+        // Echoed RemoteImeBatchEdit must not clear the open keyboard session
+        val batchFrame = com.example.tv.ProtobufWire.encodeRemoteImeBatchEdit(0, 0, "abc", imeCounter = 5, fieldCounter = 2)
+        controller.handleCommandFrame(batchFrame, java.io.ByteArrayOutputStream())
+        assertEquals(true, controller.keyboardSession.value.isActive)
+
+        // Empty RemoteImeShowRequest (field 22 with empty payload) closes session
+        val closeBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(closeBos, 22, ByteArray(0))
+        controller.handleCommandFrame(closeBos.toByteArray(), java.io.ByteArrayOutputStream())
+        assertEquals(false, controller.keyboardSession.value.isActive)
+
+        // Re-open then close with selection (-1, -1)
+        controller.handleCommandFrame(frame20Bos.toByteArray(), java.io.ByteArrayOutputStream())
+        assertEquals(true, controller.keyboardSession.value.isActive)
+        val negStatusBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeInt32Field(negStatusBos, 1, 3)
+        com.example.tv.ProtobufWire.writeInt32Field(negStatusBos, 3, -1)
+        com.example.tv.ProtobufWire.writeInt32Field(negStatusBos, 4, -1)
+        val showBos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(showBos, 1, negStatusBos.toByteArray())
+        val frame22Bos = java.io.ByteArrayOutputStream()
+        com.example.tv.ProtobufWire.writeMessageField(frame22Bos, 22, showBos.toByteArray())
+        controller.handleCommandFrame(frame22Bos.toByteArray(), java.io.ByteArrayOutputStream())
+        assertEquals(false, controller.keyboardSession.value.isActive)
+
+        controller.disconnect()
+    }
 }

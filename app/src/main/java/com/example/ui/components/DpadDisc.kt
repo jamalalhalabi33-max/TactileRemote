@@ -63,7 +63,9 @@ import kotlin.math.sqrt
 fun DpadDisc(
     diameter: Dp,
     onSendKey: (Key) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSendKeyDown: (Key) -> Unit = onSendKey,
+    onSendKeyUp: (Key) -> Unit = {}
 ) {
     val isDark = LocalThemeIsDark.current
     val view = LocalView.current
@@ -81,10 +83,13 @@ fun DpadDisc(
     val downScale = remember { Animatable(1f) }
     val leftScale = remember { Animatable(1f) }
 
-    val outerRingBrush = if (!isDark) {
-        Brush.verticalGradient(listOf(LightDpadRingTop, LightDpadRingBottom))
-    } else {
-        SolidColor(MaterialTheme.colorScheme.surface)
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val outerRingBrush = remember(isDark, surfaceColor) {
+        if (!isDark) {
+            Brush.verticalGradient(listOf(LightDpadRingTop, LightDpadRingBottom))
+        } else {
+            SolidColor(surfaceColor)
+        }
     }
 
     Box(
@@ -134,14 +139,14 @@ fun DpadDisc(
                         }
                     }
 
-                    onSendKey(hitKey)
-
                     if (hitKey == Key.OK) {
+                        onSendKeyDown(Key.OK)
                         TactileHaptics.okClick(view)
                         scope.launch {
                             okScale.animateTo(0.94f, spring(dampingRatio = 0.6f, stiffness = 800f))
                         }
                     } else {
+                        onSendKey(hitKey)
                         TactileHaptics.dpadTick(view)
                         val (alphaAnim, scaleAnim) = when (hitKey) {
                             Key.UP -> Pair(upAlpha, upScale)
@@ -157,7 +162,14 @@ fun DpadDisc(
                     }
 
                     var repeatJob: Job? = null
-                    if (hitKey != Key.OK) {
+                    var okLongPressHapticJob: Job? = null
+                    if (hitKey == Key.OK) {
+                        // Never spam OK; give distinct haptic cue once native long-press threshold is reached
+                        okLongPressHapticJob = scope.launch {
+                            delay(420)
+                            TactileHaptics.longPress(view)
+                        }
+                    } else {
                         repeatJob = scope.launch {
                             delay(350)
                             while (isActive) {
@@ -167,11 +179,17 @@ fun DpadDisc(
                         }
                     }
 
-                    do {
-                        val event = awaitPointerEvent()
-                    } while (event.changes.any { it.pressed })
-
-                    repeatJob?.cancel()
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        repeatJob?.cancel()
+                        okLongPressHapticJob?.cancel()
+                        if (hitKey == Key.OK) {
+                            onSendKeyUp(Key.OK)
+                        }
+                    }
 
                     if (hitKey == Key.OK) {
                         scope.launch {
@@ -355,12 +373,14 @@ fun DpadDisc(
         }
 
         val okDiameter = diameter * 0.38f
-        val okSurfaceBrush = if (!isDark) {
-            Brush.radialGradient(
-                listOf(LightDpadOkCenter, LightDpadOkSurface)
-            )
-        } else {
-            SolidColor(AccentBlue)
+        val okSurfaceBrush = remember(isDark) {
+            if (!isDark) {
+                Brush.radialGradient(
+                    listOf(LightDpadOkCenter, LightDpadOkSurface)
+                )
+            } else {
+                SolidColor(AccentBlue)
+            }
         }
 
         Box(

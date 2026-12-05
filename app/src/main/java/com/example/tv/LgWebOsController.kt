@@ -3,6 +3,7 @@ package com.example.tv
 import android.util.Log
 import com.example.model.ConnectionState
 import com.example.model.Key
+import com.example.model.KeyboardInputType
 import com.example.model.KeyboardSession
 import com.example.model.TvBrand
 import com.example.model.TvDevice
@@ -53,6 +54,7 @@ class LgWebOsController(
     override val keyboardSession: StateFlow<KeyboardSession> = _keyboardSession.asStateFlow()
 
     private val requestId = AtomicInteger(1)
+    private val keyboardSessionId = AtomicInteger(1)
 
     @Volatile
     private var isDisposed = false
@@ -412,31 +414,78 @@ class LgWebOsController(
             put("type", "subscribe")
             put("id", "sub_keyboard")
             put("uri", "ssap://com.webos.service.ime/registerRemoteKeyboard")
+            put("payload", JSONObject().put("subscribe", true))
         }
         webSocket.send(req.toString())
     }
 
-    private fun handleImePayload(payload: JSONObject?) {
+    internal fun handleImePayload(payload: JSONObject?) {
         if (payload == null) return
         val currentWidget = payload.optJSONObject("currentWidget")
+        val hasFocusSignal = (currentWidget != null && currentWidget.has("focus")) ||
+            payload.has("focused") ||
+            payload.has("focus") ||
+            payload.has("state")
+
+        if (!hasFocusSignal) {
+            return
+        }
+
         val isFocused = when {
-            currentWidget != null -> currentWidget.optBoolean("focus", false)
+            currentWidget != null && currentWidget.has("focus") -> currentWidget.optBoolean("focus", false)
             payload.has("focused") -> payload.optBoolean("focused", false)
             payload.has("focus") -> payload.optBoolean("focus", false)
             payload.optString("state", "") == "visible" -> true
             payload.optString("state", "") == "hidden" -> false
             else -> false
         }
-        val initialText = currentWidget?.optString("value", "") ?: payload.optString("value", "")
-        _keyboardSession.value = if (isFocused) {
-            KeyboardSession(
-                isActive = true,
-                initialText = initialText,
-                label = "LG TV Keyboard"
-            )
-        } else {
-            KeyboardSession(isActive = false)
+
+        if (!isFocused) {
+            _keyboardSession.value = KeyboardSession(isActive = false)
+            return
         }
+
+        val initialText = currentWidget?.optString("value", "")?.takeIf { it.isNotEmpty() }
+            ?: payload.optString("value", "")
+        val isPassword = currentWidget?.optBoolean("hiddenText", false)
+            ?: payload.optBoolean("hiddenText", false)
+        val contentTypeRaw = currentWidget?.optString("contentType", "default")
+            ?: payload.optString("contentType", "default")
+        val surroundingLen = currentWidget?.optInt("surroundingTextLength", 0) ?: 0
+        val focusChanged = payload.optBoolean("focusChanged", false)
+
+        val mappedType = when (contentTypeRaw.lowercase()) {
+            "url" -> KeyboardInputType.URL
+            "number", "phonenumber", "phone" -> KeyboardInputType.NUMBER
+            "email" -> KeyboardInputType.EMAIL
+            "search" -> KeyboardInputType.SEARCH
+            else -> KeyboardInputType.TEXT
+        }
+
+        val label = when {
+            isPassword -> "LG TV Password"
+            mappedType == KeyboardInputType.URL -> "LG TV URL"
+            mappedType == KeyboardInputType.SEARCH -> "LG TV Search"
+            else -> "LG TV Keyboard"
+        }
+
+        val prev = _keyboardSession.value
+        val isNewSession = !prev.isActive || focusChanged || isPassword != prev.isPassword
+        val sessionId = if (isNewSession) {
+            keyboardSessionId.getAndIncrement().toLong()
+        } else {
+            prev.sessionId
+        }
+
+        _keyboardSession.value = KeyboardSession(
+            isActive = true,
+            initialText = initialText,
+            label = label,
+            isPassword = isPassword,
+            inputType = mappedType,
+            existingTextLength = maxOf(initialText.length, surroundingLen),
+            sessionId = sessionId
+        )
     }
 
     private fun requestPointerSocket(webSocket: WebSocket, force: Boolean = false) {
@@ -546,7 +595,7 @@ class LgWebOsController(
             return
         }
         when (key) {
-            Key.UP, Key.DOWN, Key.LEFT, Key.RIGHT, Key.OK, Key.BACK -> {
+            Key.UP, Key.DOWN, Key.LEFT, Key.RIGHT, Key.OK, Key.BACK, Key.HOME -> {
                 val btnName = when (key) {
                     Key.UP -> "UP"
                     Key.DOWN -> "DOWN"
@@ -554,6 +603,7 @@ class LgWebOsController(
                     Key.RIGHT -> "RIGHT"
                     Key.OK -> "ENTER"
                     Key.BACK -> "BACK"
+                    Key.HOME -> "HOME"
                     else -> "ENTER"
                 }
                 val frame = "type:button\nname:$btnName\n\n"
@@ -596,7 +646,7 @@ class LgWebOsController(
             uri = "ssap://com.webos.service.ime/insertText",
             payload = JSONObject().apply {
                 put("text", text)
-                put("replace", 0)
+                put("replace", false)
             }
         )
     }

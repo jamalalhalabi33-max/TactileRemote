@@ -3,6 +3,7 @@ package com.example.tv
 import android.util.Log
 import com.example.model.ConnectionState
 import com.example.model.Key
+import com.example.model.KeyboardInputType
 import com.example.model.KeyboardSession
 import com.example.model.TvBrand
 import com.example.model.TvDevice
@@ -50,6 +51,16 @@ class AndroidTvController(
 
     private val imeCounter = AtomicInteger(1)
     private val fieldCounter = AtomicInteger(1)
+    private val keyboardSessionId = AtomicInteger(1)
+
+    @Volatile
+    private var trackedTvText: String = ""
+
+    @Volatile
+    private var lastLocalEditAtMs: Long = 0L
+
+    @Volatile
+    private var lastFieldCounter: Int = -1
 
     private var commandSocket: SSLSocket? = null
     private var commandOut: OutputStream? = null
@@ -175,7 +186,7 @@ class AndroidTvController(
         }
     }
 
-    private fun handleCommandFrame(frame: ByteArray, out: OutputStream) {
+    internal fun handleCommandFrame(frame: ByteArray, out: OutputStream) {
         var i = 0
         while (i < frame.size) {
             var tag = 0L
@@ -242,6 +253,9 @@ class AndroidTvController(
                     synchronized(out) {
                         ProtobufWire.writeFramedMessage(out, resp)
                     }
+                } else if (fieldNum == 20) { // remote_ime_key_inject
+                    val data = frame.copyOfRange(i, i + len)
+                    parseImeKeyInject(data)
                 } else if (fieldNum == 21) { // remote_ime_batch_edit
                     val data = frame.copyOfRange(i, i + len)
                     parseImeBatchEdit(data)
@@ -256,178 +270,273 @@ class AndroidTvController(
         }
     }
 
-    private fun parseImeBatchEdit(data: ByteArray) {
-        var idx = 0
-        while (idx < data.size) {
-            val tag = data[idx++].toInt() and 0xFF
-            val fieldNum = tag ushr 3
-            val wireType = tag and 0x07
-            if (wireType == 0) {
-                var v = 0L
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    v = v or ((b and 0x7F).toLong() shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
-                }
-                if (fieldNum == 1) imeCounter.set(v.toInt())
-                if (fieldNum == 2) fieldCounter.set(v.toInt())
-            } else if (wireType == 2) {
-                var l = 0
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    l = l or ((b and 0x7F) shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
-                }
-                if (fieldNum == 3 && idx + l <= data.size) { // edit_info
-                    parseEditInfo(data.copyOfRange(idx, idx + l))
-                }
-                idx += l
-            } else {
-                break
-            }
+    private fun readVarintFromArray(data: ByteArray, startIdx: Int): Pair<Long, Int> {
+        var idx = startIdx
+        var v = 0L
+        var shift = 0
+        while (idx < data.size && shift < 64) {
+            val b = data[idx++].toInt() and 0xFF
+            v = v or ((b and 0x7F).toLong() shl shift)
+            if (b and 0x80 == 0) break
+            shift += 7
         }
+        return Pair(v, idx)
     }
 
-    private fun parseEditInfo(data: ByteArray) {
-        var idx = 0
-        while (idx < data.size) {
-            val tag = data[idx++].toInt() and 0xFF
-            val fieldNum = tag ushr 3
-            val wireType = tag and 0x07
-            if (wireType == 2) {
-                var l = 0
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    l = l or ((b and 0x7F) shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
-                }
-                if (fieldNum == 2 && idx + l <= data.size) { // text_field_status
-                    parseTextFieldStatus(data.copyOfRange(idx, idx + l), isOpen = true)
-                }
-                idx += l
-            } else if (wireType == 0) {
-                while (idx < data.size && (data[idx++].toInt() and 0x80) != 0) {}
-            } else {
-                break
-            }
-        }
-    }
-
-    private fun parseImeShowRequest(data: ByteArray) {
-        var isOpen = true
+    internal fun parseImeKeyInject(data: ByteArray) {
+        var appLabel: String? = null
         var statusBytes: ByteArray? = null
 
         var idx = 0
         while (idx < data.size) {
-            val tag = data[idx++].toInt() and 0xFF
-            val fieldNum = tag ushr 3
-            val wireType = tag and 0x07
-            if (wireType == 0) { // Varint
-                var v = 0L
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    v = v or ((b and 0x7F).toLong() shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
-                }
-                if (fieldNum == 1) {
-                    imeCounter.set(v.toInt())
-                } else if (fieldNum == 2 || fieldNum == 3) {
-                    // Boolean open / show flag
-                    isOpen = (v != 0L)
-                }
-            } else if (wireType == 2) { // Length-delimited
-                var len = 0
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    len = len or ((b and 0x7F) shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
-                }
-                if (idx + len <= data.size) {
-                    // Either field 1 or field 2 can be remote_text_field_status
-                    if (fieldNum == 1 || fieldNum == 2) {
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            if (wireType == 0) {
+                idx = readVarintFromArray(data, idx).second
+            } else if (wireType == 2) {
+                val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                val len = lenLong.toInt()
+                idx = afterLen
+                if (len >= 0 && idx + len <= data.size) {
+                    if (fieldNum == 1) { // app_info (RemoteAppInfo)
+                        appLabel = parseAppInfoLabel(data.copyOfRange(idx, idx + len))
+                    } else if (fieldNum == 2) { // text_field_status (RemoteTextFieldStatus)
                         statusBytes = data.copyOfRange(idx, idx + len)
                     }
+                    idx += len
+                } else {
+                    break
                 }
-                idx += len
+            } else if (wireType == 1) {
+                idx += 8
+            } else if (wireType == 5) {
+                idx += 4
             } else {
                 break
             }
         }
 
-        if (!isOpen) {
-            _keyboardSession.value = KeyboardSession(isActive = false)
-            return
+        if (statusBytes != null) {
+            parseTextFieldStatus(statusBytes, isOpen = true, fallbackLabel = appLabel)
+        } else {
+            closeKeyboardSession()
+        }
+    }
+
+    private fun parseAppInfoLabel(data: ByteArray): String? {
+        var label: String? = null
+        var idx = 0
+        while (idx < data.size) {
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            if (wireType == 0) {
+                idx = readVarintFromArray(data, idx).second
+            } else if (wireType == 2) {
+                val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                val len = lenLong.toInt()
+                idx = afterLen
+                if (len >= 0 && idx + len <= data.size) {
+                    if (fieldNum == 10) {
+                        label = String(data, idx, len, Charsets.UTF_8).takeIf { it.isNotBlank() }
+                    }
+                    idx += len
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        return label
+    }
+
+    internal fun parseImeBatchEdit(data: ByteArray) {
+        var idx = 0
+        while (idx < data.size) {
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            if (wireType == 0) {
+                val (v, afterVal) = readVarintFromArray(data, idx)
+                idx = afterVal
+                if (fieldNum == 1) imeCounter.set(v.toInt())
+                if (fieldNum == 2) fieldCounter.set(v.toInt())
+            } else if (wireType == 2) {
+                val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                val l = lenLong.toInt()
+                idx = afterLen
+                if (l >= 0 && idx + l <= data.size) {
+                    idx += l
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    internal fun parseImeShowRequest(data: ByteArray) {
+        var statusBytes: ByteArray? = null
+
+        var idx = 0
+        while (idx < data.size) {
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            if (wireType == 0) { // Varint
+                val (v, afterVal) = readVarintFromArray(data, idx)
+                idx = afterVal
+                if (fieldNum == 1) {
+                    imeCounter.set(v.toInt())
+                }
+            } else if (wireType == 2) { // Length-delimited
+                val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                val len = lenLong.toInt()
+                idx = afterLen
+                if (len >= 0 && idx + len <= data.size) {
+                    if (fieldNum == 1 || fieldNum == 2) {
+                        statusBytes = data.copyOfRange(idx, idx + len)
+                    }
+                    idx += len
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
         }
 
         if (statusBytes != null) {
             parseTextFieldStatus(statusBytes, isOpen = true)
         } else {
-            _keyboardSession.value = KeyboardSession(
-                isActive = true,
-                initialText = "",
-                label = "Android TV Keyboard"
-            )
+            closeKeyboardSession()
         }
     }
 
-    private fun parseTextFieldStatus(data: ByteArray, isOpen: Boolean) {
+    private fun closeKeyboardSession() {
+        trackedTvText = ""
+        lastFieldCounter = -1
+        _keyboardSession.value = KeyboardSession(isActive = false)
+    }
+
+    private fun parseTextFieldStatus(
+        data: ByteArray,
+        isOpen: Boolean,
+        fallbackLabel: String? = null
+    ) {
         if (!isOpen) {
-            _keyboardSession.value = KeyboardSession(isActive = false)
+            closeKeyboardSession()
             return
         }
         var text = ""
-        var label = "Android TV Keyboard"
+        var label = fallbackLabel ?: "Google TV Keyboard"
+        var counterVal = fieldCounter.get()
+        var startPos = 0
+        var endPos = 0
+        var hasStart = false
+        var hasEnd = false
+        var inputTypeFlags = 0
+        var hasInputType = false
+
         var idx = 0
         while (idx < data.size) {
-            val tag = data[idx++].toInt() and 0xFF
-            val fieldNum = tag ushr 3
-            val wireType = tag and 0x07
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
             if (wireType == 0) {
-                var v = 0L
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    v = v or ((b and 0x7F).toLong() shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
-                }
-                if (fieldNum == 1) { // counter_field
-                    fieldCounter.set(v.toInt())
+                val (v, afterVal) = readVarintFromArray(data, idx)
+                idx = afterVal
+                when (fieldNum) {
+                    1 -> counterVal = v.toInt()
+                    3 -> { startPos = v.toInt(); hasStart = true }
+                    4 -> { endPos = v.toInt(); hasEnd = true }
+                    5 -> { inputTypeFlags = v.toInt(); hasInputType = true }
                 }
             } else if (wireType == 2) {
-                var len = 0
-                var shift = 0
-                while (idx < data.size) {
-                    val b = data[idx++].toInt() and 0xFF
-                    len = len or ((b and 0x7F) shl shift)
-                    if (b and 0x80 == 0) break
-                    shift += 7
+                val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                val len = lenLong.toInt()
+                idx = afterLen
+                if (len >= 0 && idx + len <= data.size) {
+                    if (fieldNum == 2) { // value
+                        text = String(data, idx, len, Charsets.UTF_8)
+                    } else if (fieldNum == 6) { // label
+                        val parsedLabel = String(data, idx, len, Charsets.UTF_8).trim()
+                        if (parsedLabel.isNotEmpty()) {
+                            label = parsedLabel
+                        }
+                    }
+                    idx += len
+                } else {
+                    break
                 }
-                if (fieldNum == 2 && idx + len <= data.size) { // value
-                    text = String(data, idx, len, Charsets.UTF_8)
-                } else if (fieldNum == 6 && idx + len <= data.size) { // label
-                    label = String(data, idx, len, Charsets.UTF_8).ifEmpty { "Android TV Keyboard" }
-                }
-                idx += len
             } else {
                 break
             }
         }
+
+        // Negative selection (-1) means field lost focus / IME closed
+        if ((hasStart && startPos < 0) || (hasEnd && endPos < 0)) {
+            closeKeyboardSession()
+            return
+        }
+
+        fieldCounter.set(counterVal)
+        val isPassword = computeIsPassword(inputTypeFlags)
+        val mappedInputType = computeInputType(inputTypeFlags, label)
+
+        val wasActive = _keyboardSession.value.isActive
+        val isNewField = !wasActive || counterVal != lastFieldCounter || isPassword != _keyboardSession.value.isPassword
+        val recentlyTypedLocally = (System.currentTimeMillis() - lastLocalEditAtMs) < 700L
+
+        if (!isNewField && recentlyTypedLocally) {
+            // Ignore stale echo from TV while user is typing rapidly
+            return
+        }
+
+        lastFieldCounter = counterVal
+        trackedTvText = text
+        val sessionId = if (isNewField) {
+            keyboardSessionId.getAndIncrement().toLong()
+        } else {
+            _keyboardSession.value.sessionId
+        }
+
         _keyboardSession.value = KeyboardSession(
             isActive = true,
             initialText = text,
-            label = label
+            label = label,
+            isPassword = isPassword,
+            inputType = mappedInputType,
+            existingTextLength = text.length,
+            sessionId = sessionId
         )
+    }
+
+    private fun computeIsPassword(inputType: Int): Boolean {
+        val typeClass = inputType and 0x0F
+        val variation = inputType and 0xFF0
+        return (typeClass == 1 && (variation == 0x80 || variation == 0x90 || variation == 0xE0)) ||
+            (typeClass == 2 && variation == 0x10)
+    }
+
+    private fun computeInputType(inputType: Int, label: String): KeyboardInputType {
+        val typeClass = inputType and 0x0F
+        val variation = inputType and 0xFF0
+        return when {
+            typeClass == 2 || typeClass == 3 -> KeyboardInputType.NUMBER
+            typeClass == 1 && variation == 0x10 -> KeyboardInputType.URL
+            typeClass == 1 && (variation == 0x20 || variation == 0xD0) -> KeyboardInputType.EMAIL
+            label.contains("search", ignoreCase = true) -> KeyboardInputType.SEARCH
+            else -> KeyboardInputType.TEXT
+        }
     }
 
     private fun startPairing() {
@@ -597,20 +706,22 @@ class AndroidTvController(
         return data
     }
 
-    override fun send(key: Key) {
+    private fun keyCodeFor(key: Key): Int = when (key) {
+        Key.UP -> 19       // KEYCODE_DPAD_UP
+        Key.DOWN -> 20     // KEYCODE_DPAD_DOWN
+        Key.LEFT -> 21     // KEYCODE_DPAD_LEFT
+        Key.RIGHT -> 22    // KEYCODE_DPAD_RIGHT
+        Key.OK -> 23       // KEYCODE_DPAD_CENTER
+        Key.BACK -> 4      // KEYCODE_BACK
+        Key.HOME -> 3      // KEYCODE_HOME
+        Key.VOLUME_UP -> 24 // KEYCODE_VOLUME_UP
+        Key.VOLUME_DOWN -> 25 // KEYCODE_VOLUME_DOWN
+        Key.MUTE -> 164    // KEYCODE_VOLUME_MUTE
+    }
+
+    private fun sendKeyInject(keyCode: Int, direction: Int) {
         val out = commandOut ?: return
-        val keyCode = when (key) {
-            Key.UP -> 19       // KEYCODE_DPAD_UP
-            Key.DOWN -> 20     // KEYCODE_DPAD_DOWN
-            Key.LEFT -> 21     // KEYCODE_DPAD_LEFT
-            Key.RIGHT -> 22    // KEYCODE_DPAD_RIGHT
-            Key.OK -> 23       // KEYCODE_DPAD_CENTER
-            Key.BACK -> 4      // KEYCODE_BACK
-            Key.VOLUME_UP -> 24 // KEYCODE_VOLUME_UP
-            Key.VOLUME_DOWN -> 25 // KEYCODE_VOLUME_DOWN
-            Key.MUTE -> 164    // KEYCODE_VOLUME_MUTE
-        }
-        val msg = ProtobufWire.encodeRemoteKeyInject(keyCode, direction = 3)
+        val msg = ProtobufWire.encodeRemoteKeyInject(keyCode, direction = direction)
         synchronized(out) {
             try {
                 ProtobufWire.writeFramedMessage(out, msg)
@@ -621,13 +732,36 @@ class AndroidTvController(
         }
     }
 
+    override fun send(key: Key) {
+        sendKeyInject(keyCodeFor(key), direction = 3) // SHORT
+    }
+
+    override fun sendKeyDown(key: Key) {
+        if (key == Key.OK) {
+            sendKeyInject(keyCodeFor(key), direction = 1) // START_LONG
+        } else {
+            send(key)
+        }
+    }
+
+    override fun sendKeyUp(key: Key) {
+        if (key == Key.OK) {
+            sendKeyInject(keyCodeFor(key), direction = 2) // END_LONG
+        }
+    }
+
     override fun sendText(text: String) {
         val out = commandOut ?: return
         if (text.isEmpty()) return
+        lastLocalEditAtMs = System.currentTimeMillis()
+        val cursorPos = trackedTvText.length
+        trackedTvText += text
         val currentIme = imeCounter.getAndIncrement()
-        val currentField = fieldCounter.get().let { if (it <= 0) 1 else it }
+        val currentField = fieldCounter.get().coerceAtLeast(0)
         val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
-            text = text,
+            start = cursorPos,
+            end = cursorPos,
+            value = text,
             imeCounter = currentIme,
             fieldCounter = currentField
         )
@@ -640,9 +774,87 @@ class AndroidTvController(
         }
     }
 
+    override fun sendTextEdit(oldText: String, newText: String) {
+        val out = commandOut ?: return
+        if (oldText == newText) return
+        lastLocalEditAtMs = System.currentTimeMillis()
+
+        val prefix = TvController.commonPrefixLength(oldText, newText)
+        val suffix = TvController.commonSuffixLength(oldText, newText, prefix)
+        val replaceStart = prefix
+        val replaceEnd = oldText.length - suffix
+        val replacement = newText.substring(prefix, newText.length - suffix)
+        trackedTvText = newText
+
+        if (suffix == 0 && replacement.isEmpty() && replaceEnd > replaceStart) {
+            // Pure deletion at the end -> KEYCODE_DEL works reliably across all Android TV apps
+            val deleteCount = replaceEnd - replaceStart
+            synchronized(out) {
+                try {
+                    repeat(deleteCount) {
+                        val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
+                        ProtobufWire.writeFramedMessage(out, msg)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error sending backspace: ${e.message}")
+                }
+            }
+            return
+        }
+
+        if (suffix == 0 && replaceStart < oldText.length && replacement.isNotEmpty()) {
+            // Predictive word replacement at the end: delete replaced tail, then insert new suffix
+            val deleteCount = oldText.length - replaceStart
+            val currentIme = imeCounter.getAndIncrement()
+            val currentField = fieldCounter.get().coerceAtLeast(0)
+            val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
+                start = replaceStart,
+                end = replaceStart,
+                value = replacement,
+                imeCounter = currentIme,
+                fieldCounter = currentField
+            )
+            synchronized(out) {
+                try {
+                    repeat(deleteCount) {
+                        val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
+                        ProtobufWire.writeFramedMessage(out, msg)
+                    }
+                    ProtobufWire.writeFramedMessage(out, batchEdit)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error sending IME replacement: ${e.message}")
+                }
+            }
+            return
+        }
+
+        // Pure append or mid-string edit via RemoteImeBatchEdit
+        val currentIme = imeCounter.getAndIncrement()
+        val currentField = fieldCounter.get().coerceAtLeast(0)
+        val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
+            start = replaceStart,
+            end = replaceEnd,
+            value = replacement,
+            imeCounter = currentIme,
+            fieldCounter = currentField
+        )
+        synchronized(out) {
+            try {
+                ProtobufWire.writeFramedMessage(out, batchEdit)
+            } catch (e: Exception) {
+                Log.w(TAG, "Error sending IME batch edit: ${e.message}")
+            }
+        }
+    }
+
     override fun sendBackspace(count: Int) {
         val out = commandOut ?: return
         if (count <= 0) return
+        lastLocalEditAtMs = System.currentTimeMillis()
+        if (trackedTvText.isNotEmpty()) {
+            val keep = (trackedTvText.length - count).coerceAtLeast(0)
+            trackedTvText = trackedTvText.substring(0, keep)
+        }
         // KEYCODE_DEL = 67
         synchronized(out) {
             try {
@@ -671,10 +883,6 @@ class AndroidTvController(
 
     override fun setKeyboardActive(active: Boolean) {
         _keyboardSession.value = _keyboardSession.value.copy(isActive = active)
-        if (!active) {
-            // Dismiss Gboard on Android TV by injecting BACK or clearing focus
-            send(Key.BACK)
-        }
     }
 
     override fun disconnect() {

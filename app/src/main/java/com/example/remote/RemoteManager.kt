@@ -60,6 +60,9 @@ class RemoteManager(
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
+    // Strict FIFO queue for real-time IME text edits, backspaces, and enter
+    private val imeChannel = Channel<() -> Unit>(capacity = Channel.UNLIMITED)
+
     // Offline buffer: max 5 events, TTL 2.0 seconds (2000 ms)
     private data class OfflineKey(val key: Key, val timestamp: Long)
     private val offlineQueue = ArrayDeque<OfflineKey>(5)
@@ -74,6 +77,12 @@ class RemoteManager(
         scope.launch(Dispatchers.IO) {
             for (key in keyChannel) {
                 processKey(key)
+            }
+        }
+
+        scope.launch(Dispatchers.IO) {
+            for (imeOp in imeChannel) {
+                imeOp()
             }
         }
 
@@ -140,6 +149,34 @@ class RemoteManager(
         return keyChannel.trySend(key).isSuccess
     }
 
+    fun sendKeyDown(key: Key) {
+        if (key == Key.OK) {
+            val controller = activeController
+            val state = _connectionState.value
+            if (controller != null && state is ConnectionState.Connected) {
+                scope.launch {
+                    controller.sendKeyDown(key)
+                }
+            } else {
+                sendKey(key)
+            }
+        } else {
+            sendKey(key)
+        }
+    }
+
+    fun sendKeyUp(key: Key) {
+        if (key == Key.OK) {
+            val controller = activeController
+            val state = _connectionState.value
+            if (controller != null && state is ConnectionState.Connected) {
+                scope.launch {
+                    controller.sendKeyUp(key)
+                }
+            }
+        }
+    }
+
     fun sendPointerMove(dx: Float, dy: Float, down: Boolean = false) {
         activeController?.sendPointerMove(dx, dy, down)
     }
@@ -153,15 +190,27 @@ class RemoteManager(
     }
 
     fun sendText(text: String) {
-        activeController?.sendText(text)
+        imeChannel.trySend {
+            activeController?.sendText(text)
+        }
+    }
+
+    fun sendTextEdit(oldText: String, newText: String) {
+        imeChannel.trySend {
+            activeController?.sendTextEdit(oldText, newText)
+        }
     }
 
     fun sendBackspace(count: Int = 1) {
-        activeController?.sendBackspace(count)
+        imeChannel.trySend {
+            activeController?.sendBackspace(count)
+        }
     }
 
     fun sendEnter() {
-        activeController?.sendEnter()
+        imeChannel.trySend {
+            activeController?.sendEnter()
+        }
     }
 
     fun setKeyboardActive(active: Boolean) {

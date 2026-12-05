@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -51,6 +52,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+private val UPPER_BLOCK_SHAPE = RoundedCornerShape(40.dp)
+
 @Composable
 fun UpperBlock(
     onSendKey: (Key) -> Unit,
@@ -89,7 +92,7 @@ private fun BackKey(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val scale = remember { Animatable(1f) }
-    val shape = RoundedCornerShape(40.dp)
+    val shape = UPPER_BLOCK_SHAPE
 
     val baseColor = if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface
     val iconColor = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface
@@ -115,14 +118,12 @@ private fun BackKey(
             .testTag("key_back")
             .semantics {
                 role = Role.Button
-                contentDescription = "Back button"
+                contentDescription = "Back button. Long press for Home."
             }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
-                    onSendKey(Key.BACK)
-                    TactileHaptics.backDoubleTick(view, scope)
 
                     scope.launch {
                         scale.animateTo(
@@ -131,9 +132,27 @@ private fun BackKey(
                         )
                     }
 
-                    do {
-                        val event = awaitPointerEvent()
-                    } while (event.changes.any { it.pressed })
+                    var longPressTriggered = false
+                    val longPressJob = scope.launch {
+                        delay(420)
+                        if (isActive) {
+                            longPressTriggered = true
+                            onSendKey(Key.HOME)
+                            TactileHaptics.longPress(view)
+                        }
+                    }
+
+                    var releasedCleanly = false
+                    try {
+                        releasedCleanly = waitForUpOrCancellation() != null
+                    } finally {
+                        longPressJob.cancel()
+                    }
+
+                    if (!longPressTriggered && releasedCleanly) {
+                        onSendKey(Key.BACK)
+                        TactileHaptics.backDoubleTick(view, scope)
+                    }
 
                     scope.launch {
                         scale.animateTo(
@@ -166,7 +185,7 @@ private fun VolumePill(
     modifier: Modifier = Modifier
 ) {
     val isDark = LocalThemeIsDark.current
-    val shape = RoundedCornerShape(40.dp)
+    val shape = UPPER_BLOCK_SHAPE
 
     val baseColor = if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface
     val iconColor = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface

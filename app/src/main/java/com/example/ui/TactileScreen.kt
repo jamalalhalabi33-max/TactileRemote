@@ -7,6 +7,9 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,19 +23,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NearMe
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -72,13 +80,19 @@ import com.example.ui.components.TvKeyboardInput
 import com.example.ui.components.UpperBlock
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.DarkBorder
+import com.example.ui.theme.DarkSurface
+import com.example.ui.theme.DarkText
+import com.example.ui.theme.LightBorder
 import com.example.ui.theme.LightButtonBase
 import com.example.ui.theme.LightButtonIcon
 import com.example.ui.theme.LightGradientBottom
 import com.example.ui.theme.LightGradientMiddle
 import com.example.ui.theme.LightGradientTop
+import com.example.ui.theme.LightSurface
 import com.example.ui.theme.LocalThemeIsDark
+import com.example.ui.theme.StatusConnected
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -94,8 +108,19 @@ fun TactileScreen(
     val view = LocalView.current
     val currentDevice by remoteManager.currentDevice.collectAsState()
     val connectionState by remoteManager.connectionState.collectAsState()
-    val savedDevices by remoteManager.storage.savedDevicesFlow.collectAsState(initial = emptyList())
+    val keyboardSession by remoteManager.keyboardSession.collectAsState()
     var showDevicesSheet by remember { mutableStateOf(false) }
+    var dismissedSessionId by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(keyboardSession.isActive) {
+        if (!keyboardSession.isActive) {
+            dismissedSessionId = null
+        }
+    }
+
+    val showKeyboardPopup = keyboardSession.isActive &&
+        !showDevicesSheet &&
+        dismissedSessionId != keyboardSession.sessionId
 
     // LG Magic Remote mouse/touchpad mode toggle
     var isMouseMode by remember { mutableStateOf(false) }
@@ -117,13 +142,21 @@ fun TactileScreen(
         }
     }
 
-    var hasAutoOpened by remember { mutableStateOf(false) }
-    LaunchedEffect(savedDevices) {
-        if (!hasAutoOpened && savedDevices.isEmpty() && currentDevice == null) {
-            hasAutoOpened = true
+    var wasKeyboardShown by remember { mutableStateOf(false) }
+    LaunchedEffect(showKeyboardPopup) {
+        if (showKeyboardPopup) {
+            wasKeyboardShown = true
+        } else if (wasKeyboardShown) {
+            wasKeyboardShown = false
+            keepFullScreen()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val saved = remoteManager.storage.savedDevicesFlow.first()
+        if (saved.isEmpty() && remoteManager.currentDevice.value == null) {
             delay(400)
             showDevicesSheet = true
-            keepFullScreen()
         }
     }
 
@@ -159,14 +192,17 @@ fun TactileScreen(
     }
 
     val statusBarPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val backgroundBrush = if (!isDark) {
-        Brush.verticalGradient(
-            listOf(LightGradientTop, LightGradientMiddle, LightGradientBottom)
-        )
-    } else {
-        Brush.linearGradient(
-            listOf(MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.background)
-        )
+    val darkBackground = MaterialTheme.colorScheme.background
+    val backgroundBrush = remember(isDark, darkBackground) {
+        if (!isDark) {
+            Brush.verticalGradient(
+                listOf(LightGradientTop, LightGradientMiddle, LightGradientBottom)
+            )
+        } else {
+            Brush.linearGradient(
+                listOf(darkBackground, darkBackground)
+            )
+        }
     }
 
     BoxWithConstraints(
@@ -222,7 +258,7 @@ fun TactileScreen(
                         )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
-                            indication = ripple(bounded = true),
+                            indication = remember { ripple(bounded = true) },
                             onClick = onToggleTheme
                         )
                         .testTag("theme_toggle_button")
@@ -245,7 +281,6 @@ fun TactileScreen(
                     device = currentDevice,
                     connectionState = connectionState,
                     onClick = {
-                        keepFullScreen()
                         showDevicesSheet = true
                     }
                 )
@@ -274,7 +309,7 @@ fun TactileScreen(
                             )
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
-                                indication = ripple(bounded = true),
+                                indication = remember { ripple(bounded = true) },
                                 onClick = {
                                     isMouseMode = !isMouseMode
                                     TactileHaptics.dpadTick(view)
@@ -339,7 +374,9 @@ fun TactileScreen(
                     } else {
                         DpadDisc(
                             diameter = dpadDiameter,
-                            onSendKey = { key -> remoteManager.sendKey(key) }
+                            onSendKey = { key -> remoteManager.sendKey(key) },
+                            onSendKeyDown = { key -> remoteManager.sendKeyDown(key) },
+                            onSendKeyUp = { key -> remoteManager.sendKeyUp(key) }
                         )
                     }
                 }
@@ -373,14 +410,79 @@ fun TactileScreen(
             remoteManager = remoteManager,
             onDismiss = {
                 showDevicesSheet = false
-                keepFullScreen()
             }
         )
 
-        // Fully automatic TV Keyboard Input Bar (displays when TV native keyboard opens, syncs real-time input)
+        // Reopen pill if user dismissed popup while TV input field is still active
+        AnimatedVisibility(
+            visible = keyboardSession.isActive && !showKeyboardPopup && !showDevicesSheet,
+            enter = fadeIn(tween(180)) + slideInVertically(initialOffsetY = { it / 2 }),
+            exit = fadeOut(tween(140)) + slideOutVertically(targetOffsetY = { it / 2 }),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .shadow(
+                        elevation = if (!isDark) 8.dp else 4.dp,
+                        shape = CircleShape,
+                        ambientColor = Color.Black.copy(alpha = 0.25f),
+                        spotColor = Color.Black.copy(alpha = 0.35f)
+                    )
+                    .clip(CircleShape)
+                    .background(if (isDark) DarkSurface else LightSurface)
+                    .border(1.dp, if (isDark) DarkBorder else LightBorder, CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = ripple(bounded = true),
+                        onClick = {
+                            TactileHaptics.dpadTick(view)
+                            dismissedSessionId = null
+                        }
+                    )
+                    .padding(horizontal = 18.dp, vertical = 12.dp)
+                    .testTag("reopen_keyboard_pill")
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "Open TV keyboard"
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(StatusConnected)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Rounded.Keyboard,
+                    contentDescription = null,
+                    tint = AccentBlue,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Type on TV",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (isDark) DarkText else LightButtonIcon
+                )
+            }
+        }
+
+        // Fully automatic TV Keyboard Popup (opens when TV input focuses, syncs in real time)
         TvKeyboardInput(
+            session = keyboardSession,
+            visible = showKeyboardPopup,
             remoteManager = remoteManager,
-            modifier = Modifier.align(Alignment.BottomCenter)
+            onDismiss = {
+                dismissedSessionId = keyboardSession.sessionId
+                keepFullScreen()
+            },
+            modifier = Modifier.fillMaxSize()
         )
     }
 }

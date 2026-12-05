@@ -1,44 +1,67 @@
 package com.example.ui.components
 
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,245 +70,540 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.model.KeyboardInputType
+import com.example.model.KeyboardSession
 import com.example.remote.RemoteManager
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.DarkBorder
+import com.example.ui.theme.DarkSurface
+import com.example.ui.theme.DarkText
 import com.example.ui.theme.LightBorder
+import com.example.ui.theme.LightButtonIcon
+import com.example.ui.theme.LightSurface
 import com.example.ui.theme.LocalThemeIsDark
+import com.example.ui.theme.StatusConnected
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+private val KEYBOARD_CARD_SHAPE = RoundedCornerShape(28.dp)
+private val KEYBOARD_WELL_SHAPE = RoundedCornerShape(18.dp)
 
 @Composable
 fun TvKeyboardInput(
+    session: KeyboardSession,
+    visible: Boolean,
     remoteManager: RemoteManager,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isDark = LocalThemeIsDark.current
-    val session by remoteManager.keyboardSession.collectAsState()
+    val view = LocalView.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
+
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
+    var passwordVisible by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
-    if (session.isActive) {
-        BackHandler {
-            remoteManager.setKeyboardActive(false)
-            keyboardController?.hide()
-        }
-    }
-
-    LaunchedEffect(session.isActive) {
-        if (session.isActive) {
+    // Synchronize initialText when a new TV input session opens (without clobbering mid-typing)
+    LaunchedEffect(visible, session.sessionId) {
+        if (visible) {
             val initial = session.initialText
             textValue = TextFieldValue(
                 text = initial,
                 selection = TextRange(initial.length)
             )
+            passwordVisible = false
             isSubmitting = false
-            delay(50)
-            focusRequester.requestFocus()
-            keyboardController?.show()
         } else {
-            textValue = TextFieldValue("")
-            isSubmitting = false
             keyboardController?.hide()
         }
     }
 
-    fun submitAndClose() {
+    // Also update if TV populates initialText shortly after opening while user hasn't typed yet
+    LaunchedEffect(session.initialText, session.sessionId) {
+        if (visible && textValue.text.isEmpty() && session.initialText.isNotEmpty()) {
+            textValue = TextFieldValue(
+                text = session.initialText,
+                selection = TextRange(session.initialText.length)
+            )
+        }
+    }
+
+    if (visible) {
+        BackHandler {
+            keyboardController?.hide()
+            onDismiss()
+        }
+    }
+
+    fun submitOnTv() {
         if (isSubmitting) return
         isSubmitting = true
+        TactileHaptics.okClick(view)
         remoteManager.sendEnter()
-        remoteManager.setKeyboardActive(false)
         keyboardController?.hide()
+        onDismiss()
+    }
+
+    fun triggerBackspace() {
+        TactileHaptics.dpadTick(view)
+        val current = textValue.text
+        if (current.isNotEmpty()) {
+            val selStart = textValue.selection.start.coerceIn(0, current.length)
+            val selEnd = textValue.selection.end.coerceIn(0, current.length)
+            val nextText = if (selStart != selEnd) {
+                current.removeRange(minOf(selStart, selEnd), maxOf(selStart, selEnd))
+            } else if (selStart > 0) {
+                current.removeRange(selStart - 1, selStart)
+            } else {
+                current.dropLast(1)
+            }
+            val newCursor = if (selStart != selEnd) minOf(selStart, selEnd) else (selStart - 1).coerceAtLeast(0)
+            remoteManager.sendTextEdit(current, nextText)
+            textValue = TextFieldValue(text = nextText, selection = TextRange(newCursor))
+        } else {
+            // Works even when TV field has pre-existing characters (e.g. LG webOS)
+            remoteManager.sendBackspace(1)
+        }
     }
 
     AnimatedVisibility(
-        visible = session.isActive,
-        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(150)),
         modifier = modifier
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.50f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {
+                        keyboardController?.hide()
+                        onDismiss()
+                    }
+                )
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .navigationBarsPadding(),
+            contentAlignment = Alignment.BottomCenter
         ) {
+            val cardShape = KEYBOARD_CARD_SHAPE
+            val cardSurface = if (isDark) DarkSurface else LightSurface
+            val cardText = if (isDark) DarkText else LightButtonIcon
+            val cardBorder = if (isDark) DarkBorder else LightBorder
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .shadow(
-                        elevation = if (!isDark) 12.dp else 0.dp,
-                        shape = RoundedCornerShape(24.dp),
-                        ambientColor = Color.Black.copy(alpha = 0.1f),
-                        spotColor = Color.Black.copy(alpha = 0.16f)
+                    .widthIn(max = 520.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .animateEnterExit(
+                        enter = slideInVertically(
+                            initialOffsetY = { it / 2 },
+                            animationSpec = tween(220, easing = FastOutSlowInEasing)
+                        ) + scaleIn(
+                            initialScale = 0.96f,
+                            animationSpec = tween(220, easing = FastOutSlowInEasing)
+                        ),
+                        exit = slideOutVertically(
+                            targetOffsetY = { it / 2 },
+                            animationSpec = tween(160, easing = FastOutSlowInEasing)
+                        ) + scaleOut(
+                            targetScale = 0.96f,
+                            animationSpec = tween(160, easing = FastOutSlowInEasing)
+                        )
                     )
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(MaterialTheme.colorScheme.surface)
-                    .then(
-                        if (isDark) Modifier.border(1.dp, DarkBorder, RoundedCornerShape(24.dp))
-                        else Modifier.border(1.dp, LightBorder, RoundedCornerShape(24.dp))
+                    .shadow(
+                        elevation = if (!isDark) 16.dp else 8.dp,
+                        shape = cardShape,
+                        ambientColor = Color.Black.copy(alpha = 0.35f),
+                        spotColor = Color.Black.copy(alpha = 0.45f)
+                    )
+                    .clip(cardShape)
+                    .background(cardSurface)
+                    .border(1.dp, cardBorder, cardShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
                     )
                     .padding(16.dp)
                     .testTag("tv_keyboard_bar")
             ) {
-                // Header with label and close button
+                // Header: Live status dot + field label + LIVE pill + Backspace + Close
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(AccentBlue.copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Keyboard,
-                                contentDescription = null,
-                                tint = AccentBlue,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LivePulseDot()
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
                             text = session.label,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = cardText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(StatusConnected.copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "LIVE",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp
+                                ),
+                                color = StatusConnected
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    val actionBg = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+                    val actionBorder = if (isDark) Color.White.copy(alpha = 0.10f) else LightBorder
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        // Tactile hold-to-repeat Backspace button (deletes even when phone field is empty)
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .testTag("tv_keyboard_backspace_button")
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "Backspace on TV"
+                                }
+                                .pointerInput(session.sessionId) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        down.consume()
+                                        triggerBackspace()
+                                        val repeatJob: Job = scope.launch {
+                                            delay(360)
+                                            while (isActive) {
+                                                triggerBackspace()
+                                                delay(85)
+                                            }
+                                        }
+                                        try {
+                                            do {
+                                                val event = awaitPointerEvent()
+                                            } while (event.changes.any { it.pressed })
+                                        } finally {
+                                            repeatJob.cancel()
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(actionBg)
+                                    .border(1.dp, actionBorder, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Backspace,
+                                    contentDescription = null,
+                                    tint = cardText.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = ripple(bounded = true),
+                                    onClick = {
+                                        keyboardController?.hide()
+                                        onDismiss()
+                                    }
+                                )
+                                .testTag("tv_keyboard_close_button")
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "Dismiss keyboard popup"
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(actionBg)
+                                    .border(1.dp, actionBorder, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = null,
+                                    tint = cardText.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Sculpted recessed hardware input well
+                val wellShape = KEYBOARD_WELL_SHAPE
+                val wellBg = if (isDark) Color(0xFF101013) else Color(0xFFEAEFF5)
+                val leadingIcon = when {
+                    session.isPassword -> Icons.Rounded.Lock
+                    session.inputType == KeyboardInputType.SEARCH -> Icons.Rounded.Search
+                    session.inputType == KeyboardInputType.URL -> Icons.Rounded.Link
+                    else -> Icons.Rounded.Keyboard
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(wellShape)
+                        .background(wellBg)
+                        .border(1.5.dp, AccentBlue.copy(alpha = 0.80f), wellShape)
+                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = leadingIcon,
+                        contentDescription = null,
+                        tint = AccentBlue,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (textValue.text.isEmpty()) {
+                            Text(
+                                text = if (session.isPassword) "Enter password on TV..." else "Type to mirror live on TV...",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 16.sp),
+                                color = cardText.copy(alpha = 0.38f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        // Auto-focus & pop up soft keyboard the instant the input well mounts
+                        LaunchedEffect(session.sessionId) {
+                            delay(40)
+                            try {
+                                focusRequester.requestFocus()
+                            } catch (_: Exception) {}
+                            keyboardController?.show()
+                            delay(80)
+                            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                        }
+
+                        BasicTextField(
+                            value = textValue,
+                            onValueChange = { newValue ->
+                                val oldText = textValue.text
+                                val newText = newValue.text
+                                if (oldText != newText) {
+                                    remoteManager.sendTextEdit(oldText, newText)
+                                }
+                                textValue = newValue
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = cardText,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            cursorBrush = SolidColor(AccentBlue),
+                            visualTransformation = if (session.isPassword && !passwordVisible) {
+                                PasswordVisualTransformation()
+                            } else {
+                                VisualTransformation.None
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = when {
+                                    session.isPassword -> KeyboardType.Password
+                                    session.inputType == KeyboardInputType.URL -> KeyboardType.Uri
+                                    session.inputType == KeyboardInputType.NUMBER -> KeyboardType.Number
+                                    session.inputType == KeyboardInputType.EMAIL -> KeyboardType.Email
+                                    else -> KeyboardType.Text
+                                },
+                                imeAction = if (session.inputType == KeyboardInputType.SEARCH) {
+                                    ImeAction.Search
+                                } else {
+                                    ImeAction.Done
+                                },
+                                autoCorrectEnabled = !session.isPassword
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { submitOnTv() },
+                                onSearch = { submitOnTv() },
+                                onGo = { submitOnTv() },
+                                onSend = { submitOnTv() }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown) {
+                                        when (keyEvent.key) {
+                                            Key.Enter, Key.NumPadEnter -> {
+                                                submitOnTv()
+                                                true
+                                            }
+                                            Key.Backspace -> {
+                                                if (textValue.text.isEmpty()) {
+                                                    TactileHaptics.dpadTick(view)
+                                                    remoteManager.sendBackspace(1)
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            else -> false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                .testTag("tv_native_text_field")
                         )
                     }
 
-                    IconButton(
-                        onClick = {
-                            remoteManager.setKeyboardActive(false)
-                            keyboardController?.hide()
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close keyboard",
-                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                            modifier = Modifier.size(20.dp)
-                        )
+                    if (session.isPassword) {
+                        IconButton(
+                            onClick = { passwordVisible = !passwordVisible },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                                tint = cardText.copy(alpha = 0.65f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    if (textValue.text.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                TactileHaptics.dpadTick(view)
+                                val current = textValue.text
+                                if (current.isNotEmpty()) {
+                                    remoteManager.sendTextEdit(current, "")
+                                    textValue = TextFieldValue("")
+                                }
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("tv_keyboard_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cancel,
+                                contentDescription = "Clear text",
+                                tint = cardText.copy(alpha = 0.55f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Text field receiving mobile keyboard input and synchronizing in real time
-                OutlinedTextField(
-                    value = textValue,
-                    onValueChange = { newValue ->
-                        val oldText = textValue.text
-                        val newText = newValue.text
-
-                        if (newText.startsWith(oldText)) {
-                            // User appended characters
-                            val added = newText.substring(oldText.length)
-                            if (added.isNotEmpty()) {
-                                remoteManager.sendText(added)
-                            }
-                        } else if (oldText.startsWith(newText)) {
-                            // User backspaced
-                            val deleteCount = oldText.length - newText.length
-                            if (deleteCount > 0) {
-                                remoteManager.sendBackspace(deleteCount)
-                            }
-                        } else {
-                            // Replacement (predictive text, paste, or mid-string edit)
-                            val commonPrefix = commonPrefixLength(oldText, newText)
-                            val deleteCount = oldText.length - commonPrefix
-                            if (deleteCount > 0) {
-                                remoteManager.sendBackspace(deleteCount)
-                            }
-                            val added = newText.substring(commonPrefix)
-                            if (added.isNotEmpty()) {
-                                remoteManager.sendText(added)
-                            }
-                        }
-                        textValue = newValue
+                Text(
+                    text = if (session.existingTextLength > 0 && textValue.text.isEmpty()) {
+                        "TV field has existing text · Tap backspace above to delete"
+                    } else {
+                        "Instant sync active · Use keyboard Search/Done to submit"
                     },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester)
-                        .onPreviewKeyEvent { keyEvent ->
-                            if (keyEvent.type == KeyEventType.KeyDown &&
-                                (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
-                            ) {
-                                submitAndClose()
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        .testTag("tv_native_text_field"),
-                    placeholder = {
-                        Text(
-                            text = "Type on TV...",
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AccentBlue,
-                        unfocusedBorderColor = if (isDark) DarkBorder else LightBorder,
-                        focusedContainerColor = MaterialTheme.colorScheme.background,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.background,
-                        focusedTextColor = MaterialTheme.colorScheme.onBackground,
-                        unfocusedTextColor = MaterialTheme.colorScheme.onBackground
-                    ),
-                    trailingIcon = {
-                        IconButton(
-                            onClick = { submitAndClose() }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Send,
-                                contentDescription = "Submit to TV",
-                                tint = AccentBlue,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Text,
-                        imeAction = ImeAction.Done,
-                        autoCorrect = true
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = { submitAndClose() },
-                        onSearch = { submitAndClose() },
-                        onGo = { submitAndClose() },
-                        onSend = { submitAndClose() }
-                    )
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                    color = cardText.copy(alpha = 0.48f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 4.dp)
                 )
             }
         }
     }
 }
 
-private fun commonPrefixLength(a: String, b: String): Int {
-    val minLen = minOf(a.length, b.length)
-    var i = 0
-    while (i < minLen && a[i] == b[i]) {
-        i++
-    }
-    return i
+@Composable
+private fun LivePulseDot() {
+    val transition = rememberInfiniteTransition(label = "liveKeyboardDot")
+    val pulseAlpha by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(750, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "liveDotAlpha"
+    )
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .graphicsLayer { alpha = pulseAlpha }
+            .clip(CircleShape)
+            .background(StatusConnected)
+    )
 }

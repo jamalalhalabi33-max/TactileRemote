@@ -9,7 +9,9 @@ import com.example.model.TvBrand
 import com.example.model.TvDevice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -47,6 +49,10 @@ class TvDiscoveryManager(private val context: Context) {
     private val resolveMutex = Mutex()
     private val resolveQueue = Channel<NsdServiceInfo>(capacity = 64)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val lifecycleDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + lifecycleDispatcher)
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(2, TimeUnit.SECONDS)
@@ -61,16 +67,19 @@ class TvDiscoveryManager(private val context: Context) {
         if (clearPrevious) {
             clearDiscovered()
         }
-        stopScanning()
-
-        // Acquire Wi-Fi Multicast Lock to allow receiving UDP multicast packets
-        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        multicastLock = wifiManager?.createMulticastLock("tactile_discovery_multicast")?.apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-
+        scanJob?.cancel()
         scanJob = scope.launch(Dispatchers.IO) {
+            stopScanningInternal()
+
+            // Acquire Wi-Fi Multicast Lock off the main thread
+            try {
+                val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifiManager?.createMulticastLock("tactile_discovery_multicast")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: Exception) {}
+
             launch { processResolveQueue() }
             launch { runSsdpScan() }
             launch { runNsdDiscovery() }
@@ -81,7 +90,12 @@ class TvDiscoveryManager(private val context: Context) {
     fun stopScanning() {
         scanJob?.cancel()
         scanJob = null
+        lifecycleScope.launch {
+            stopScanningInternal()
+        }
+    }
 
+    private fun stopScanningInternal() {
         val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
         nsdDiscoveryListener?.let {
             try {
@@ -394,8 +408,8 @@ class TvDiscoveryManager(private val context: Context) {
                     val ip = rawIp.substringBefore("%")
                     if (ip.startsWith("fe80", ignoreCase = true) || NetworkUtils.isSelfIp(ip)) continue
 
-                    val data = packet.data.copyOf(packet.length)
-                    if (data.size < 12 || (data[2].toInt() and 0x80) == 0) continue
+                    if (packet.length < 12 || (buf[2].toInt() and 0x80) == 0) continue
+                    val data = buf.copyOf(packet.length)
                     val content = String(data, 0, packet.length, Charsets.ISO_8859_1)
                     if (content.contains("androidtvremote2", ignoreCase = true)) {
                         val tvName = extractMdnsInstanceName(data) ?: "Android TV"
@@ -437,8 +451,7 @@ class TvDiscoveryManager(private val context: Context) {
 
     private fun extractMdnsInstanceName(data: ByteArray): String? {
         val str = String(data, Charsets.UTF_8)
-        val pattern = Regex("([a-zA-Z0-9 _-]{3,32})\\._androidtvremote2")
-        val match = pattern.find(str)
+        val match = REGEX_MDNS_INSTANCE.find(str)
         return match?.groupValues?.get(1)?.trim()
     }
 
@@ -588,27 +601,38 @@ class TvDiscoveryManager(private val context: Context) {
     companion object {
         private const val TAG = "TvDiscoveryManager"
 
+        private val REGEX_MDNS_INSTANCE = Regex("([a-zA-Z0-9 _-]{3,32})\\._androidtvremote2")
+        private val REGEX_IP_BRACKETS = Regex("[\\(\\[]?\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b[\\)\\]]?")
+        private val REGEX_TECH_PARENS = Regex("(?i)\\([\\w./ -]*(?:Linux|UPnP|webOS|HPND|DLNA)[\\w./ -]*\\)")
+        private val REGEX_ANDROID_TV = Regex("(?i)\\b(?:Android-TV|Android_TV)(?:-[0-9a-fA-F]+)?\\b")
+        private val REGEX_GOOGLE_TV = Regex("(?i)\\b(?:Google-TV|Google_TV)(?:-[0-9a-fA-F]+)?\\b")
+        private val REGEX_CHROMECAST = Regex("(?i)\\bChromecast-[0-9a-fA-F]{4,}\\b")
+        private val REGEX_BRAND_PAREN_HEX = Regex("(?i)\\b(Android TV|Google TV|LG webOS TV|LG TV|Chromecast)\\s*\\([0-9a-fA-F]+\\)")
+        private val REGEX_BRAND_DASH_HEX = Regex("(?i)\\b(Android TV|Google TV|LG webOS TV|LG TV|Chromecast)\\s*-[0-9a-fA-F]+")
+        private val REGEX_WHITESPACE = Regex("\\s+")
+
         fun decodeDeviceName(rawName: String): String {
             if (rawName.isEmpty()) return rawName
             var name = rawName
-            name = name
-                .replace("%5b", "[", ignoreCase = true)
-                .replace("%5d", "]", ignoreCase = true)
-                .replace("%20", " ")
-
-            try {
-                if (name.contains("%")) {
-                    name = java.net.URLDecoder.decode(name.replace("+", "%2B"), "UTF-8")
-                }
-            } catch (_: Exception) {
+            if (name.contains('%')) {
                 name = name
                     .replace("%5b", "[", ignoreCase = true)
                     .replace("%5d", "]", ignoreCase = true)
                     .replace("%20", " ")
+                try {
+                    if (name.contains('%')) {
+                        name = java.net.URLDecoder.decode(name.replace("+", "%2B"), "UTF-8")
+                    }
+                } catch (_: Exception) {
+                    name = name
+                        .replace("%5b", "[", ignoreCase = true)
+                        .replace("%5d", "]", ignoreCase = true)
+                        .replace("%20", " ")
+                }
             }
 
-            name = name.replace(Regex("[\\(\\[]?\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b[\\)\\]]?"), "")
-            name = name.replace(Regex("(?i)\\([\\w./ -]*(?:Linux|UPnP|webOS|HPND|DLNA)[\\w./ -]*\\)"), "")
+            name = name.replace(REGEX_IP_BRACKETS, "")
+            name = name.replace(REGEX_TECH_PARENS, "")
 
             while (hasEnclosingBrackets(name)) {
                 name = name.substring(1, name.length - 1).trim()
@@ -621,13 +645,13 @@ class TvDiscoveryManager(private val context: Context) {
             }
 
             name = name
-                .replace(Regex("(?i)\\b(?:Android-TV|Android_TV)(?:-[0-9a-fA-F]+)?\\b"), "Android TV")
-                .replace(Regex("(?i)\\b(?:Google-TV|Google_TV)(?:-[0-9a-fA-F]+)?\\b"), "Google TV")
-                .replace(Regex("(?i)\\bChromecast-[0-9a-fA-F]{4,}\\b"), "Chromecast")
-                .replace(Regex("(?i)\\b(Android TV|Google TV|LG webOS TV|LG TV|Chromecast)\\s*\\([0-9a-fA-F]+\\)"), "$1")
-                .replace(Regex("(?i)\\b(Android TV|Google TV|LG webOS TV|LG TV|Chromecast)\\s*-[0-9a-fA-F]+"), "$1")
+                .replace(REGEX_ANDROID_TV, "Android TV")
+                .replace(REGEX_GOOGLE_TV, "Google TV")
+                .replace(REGEX_CHROMECAST, "Chromecast")
+                .replace(REGEX_BRAND_PAREN_HEX, "$1")
+                .replace(REGEX_BRAND_DASH_HEX, "$1")
 
-            name = name.replace(Regex("\\s+"), " ").trim()
+            name = name.replace(REGEX_WHITESPACE, " ").trim()
             return name.ifEmpty { "LG webOS TV" }
         }
 
