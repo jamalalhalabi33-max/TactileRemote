@@ -148,30 +148,51 @@ class AndroidTvController(
         commandOut = null
         commandIn = null
 
-        val socket = sslCtx.socketFactory.createSocket() as SSLSocket
-        socket.tcpNoDelay = true
-        socket.keepAlive = true
-        socket.connect(InetSocketAddress(device.ip, 6466), 2500)
-        socket.soTimeout = 4000
-        socket.startHandshake()
-        // Android TV sends remote_ping_request every ~5s; 12s timeout catches silent Wi-Fi drops quickly
-        socket.soTimeout = 12000
+        // Retry TLS handshake up to 3 times before giving up and triggering pairing.
+        // Transient SSL handshake failures (e.g., TV busy, brief Wi-Fi blip) should not
+        // immediately fall back to the pairing flow, which forces the user to re-enter a code.
+        var lastHandshakeError: Exception? = null
+        repeat(3) { attempt ->
+            if (isDisposed) return
+            try {
+                val socket = sslCtx.socketFactory.createSocket() as SSLSocket
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+                socket.connect(InetSocketAddress(device.ip, 6466), 2500)
+                socket.soTimeout = 4000
+                socket.startHandshake()
+                // Android TV sends remote_ping_request every ~5s; 12s timeout catches silent Wi-Fi drops quickly
+                socket.soTimeout = 12000
 
-        commandSocket = socket
-        commandOut = socket.outputStream
-        commandIn = socket.inputStream
+                commandSocket = socket
+                commandOut = socket.outputStream
+                commandIn = socket.inputStream
 
-        imeCounter.set(0)
-        fieldCounter.set(0)
-        hasRepliedRemoteConfigure = false
-        closeKeyboardSession()
+                imeCounter.set(0)
+                fieldCounter.set(0)
+                hasRepliedRemoteConfigure = false
+                closeKeyboardSession()
 
-        // Send initial RemoteConfigure; TV's own RemoteConfigure frame is also replied to below
-        val configMsg = ProtobufWire.encodeRemoteConfigure()
-        ProtobufWire.writeFramedMessage(commandOut!!, configMsg)
+                // Send initial RemoteConfigure; TV's own RemoteConfigure frame is also replied to below
+                val configMsg = ProtobufWire.encodeRemoteConfigure()
+                ProtobufWire.writeFramedMessage(commandOut!!, configMsg)
 
-        _connectionState.value = ConnectionState.Connected
-        startReadLoop()
+                _connectionState.value = ConnectionState.Connected
+                startReadLoop()
+                return // Success
+            } catch (e: javax.net.ssl.SSLHandshakeException) {
+                lastHandshakeError = e
+                Log.w(TAG, "TLS handshake failed (attempt ${attempt + 1}/3): ${e.message}")
+                if (attempt < 2) {
+                    try { Thread.sleep(300) } catch (_: InterruptedException) {}
+                }
+            } catch (e: Exception) {
+                // Non-SSL errors (connect timeout, etc.) — don't retry, let caller decide
+                throw e
+            }
+        }
+        // All retries exhausted — rethrow the last SSL handshake error so caller starts pairing
+        throw lastHandshakeError ?: IllegalStateException("TLS handshake failed after 3 attempts")
     }
 
     private fun startReadLoop() {
@@ -425,6 +446,19 @@ class AndroidTvController(
             fieldCounter.set(parsedField)
             if (parsedField > 0) {
                 hasConfirmedImeSession = true
+                // TV sent a valid fieldCounter > 0 via RemoteImeBatchEdit (field 21) —
+                // this confirms an active IME session even if RemoteImeShowRequest (field 22)
+                // or RemoteImeKeyInject (field 20) never arrived. Activate keyboard session.
+                if (!_keyboardSession.value.isActive) {
+                    // Synthesize a minimal text field status to open the session with current text
+                    val statusBos = java.io.ByteArrayOutputStream()
+                    ProtobufWire.writeInt32Field(statusBos, 1, parsedField)
+                    ProtobufWire.writeStringField(statusBos, 2, trackedTvText)
+                    ProtobufWire.writeInt32Field(statusBos, 3, trackedTvText.length)
+                    ProtobufWire.writeInt32Field(statusBos, 4, trackedTvText.length)
+                    ProtobufWire.writeStringField(statusBos, 6, _keyboardSession.value.label.takeIf { it.isNotBlank() } ?: "TV Keyboard")
+                    parseTextFieldStatus(statusBos.toByteArray(), isOpen = true, allowOpenNewSession = true)
+                }
             }
         }
     }

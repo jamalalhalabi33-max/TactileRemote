@@ -307,19 +307,36 @@ class LgWebOsController(
                 matches409(payloadErrorText) || errorCode == 409 || payloadErrorCode == 409
     }
 
+    private var registrationRejectCount = 0
+    private const val MAX_REGISTRATION_REJECTS = 3
+
     private fun handleRegistrationRejected(webSocket: WebSocket, reason: String) {
         if (isDisposed || webSocket !== activeCommandSocket) return
-        Log.w(TAG, "Registration key rejected ($reason) - clearing client-key and re-pairing")
-        currentClientKey = null
-        onClientKeyUpdated("")
-        isRegistered = false
-        _connectionState.value = ConnectionState.PairingRequired(
-            prompt = "Accept prompt on your TV screen",
-            brand = TvBrand.LG_WEBOS
-        )
+        registrationRejectCount++
+        Log.w(TAG, "Registration rejected ($reason), attempt $registrationRejectCount/$MAX_REGISTRATION_REJECTS")
+
+        if (registrationRejectCount >= MAX_REGISTRATION_REJECTS) {
+            // Only clear the key after repeated failures — a single 401 can be transient
+            Log.w(TAG, "Max registration rejects reached — clearing client-key and requiring re-pairing")
+            currentClientKey = null
+            onClientKeyUpdated("")
+            registrationRejectCount = 0
+            isRegistered = false
+            _connectionState.value = ConnectionState.PairingRequired(
+                prompt = "Accept prompt on your TV screen",
+                brand = TvBrand.LG_WEBOS
+            )
+        } else {
+            // Transient failure — keep the key, just retry registration
+            isRegistered = false
+            _connectionState.value = ConnectionState.PairingRequired(
+                prompt = "Accept prompt on your TV screen",
+                brand = TvBrand.LG_WEBOS
+            )
+        }
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            delay(300)
+            delay(500 * registrationRejectCount) // Exponential backoff: 500ms, 1s, 1.5s
             if (!isDisposed) {
                 connect(force = true)
             }
@@ -403,8 +420,10 @@ class LgWebOsController(
                             brand = TvBrand.LG_WEBOS
                         )
                     } else if (isRegistrationMsg && (error.contains("403") || error.contains("cancelled", ignoreCase = true))) {
+                        // Definitive pairing rejection — clear key immediately and reset reject counter
                         currentClientKey = null
                         onClientKeyUpdated("")
+                        registrationRejectCount = 0
                         _connectionState.value = ConnectionState.PairingRequired(
                             prompt = "Pairing was rejected or expired. Please accept on your TV.",
                             brand = TvBrand.LG_WEBOS
@@ -424,6 +443,7 @@ class LgWebOsController(
 
     private fun onRegistrationSucceeded(webSocket: WebSocket, key: String?, port: Int) {
         isRegistered = true
+        registrationRejectCount = 0 // Reset on successful registration
         if (!key.isNullOrEmpty()) {
             currentClientKey = key
             onClientKeyUpdated(key)
