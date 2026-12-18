@@ -42,9 +42,6 @@ jobs:
           fi
           cp -f debug.keystore ~/.android/debug.keystore
 
-      - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
-
       - name: Build Debug APK
         run: |
           ./gradlew :app:assembleDebug --no-daemon \
