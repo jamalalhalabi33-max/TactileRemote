@@ -465,11 +465,12 @@ fun TactileScreen(
             }
         )
 
-        // Manual TV Keyboard Popup (opened via top-right circular keyboard button, syncs in real time)
+        // TV Keyboard Popup (Send mode for Android TV, live sync for LG webOS)
         TvKeyboardInput(
             session = keyboardSession,
             visible = showKeyboardPopup,
             remoteManager = remoteManager,
+            isSendMode = currentDevice?.brand == TvBrand.ANDROID_TV,
             onDismiss = {
                 showKeyboardPopup = false
                 keepFullScreen()

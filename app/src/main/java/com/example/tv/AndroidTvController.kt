@@ -1143,15 +1143,68 @@ class AndroidTvController(
         }
     }
 
-    private fun sendDelKeys(out: OutputStream, count: Int) {
+    override fun commitText(oldText: String, newText: String) {
+        val out = commandOut ?: return
+        commitTextTo(out, oldText, newText, paceDelayMs = 20L, delDelayMs = 14L)
+    }
+
+    internal fun commitTextTo(
+        out: OutputStream,
+        oldText: String,
+        newText: String,
+        paceDelayMs: Long = 20L,
+        delDelayMs: Long = 14L
+    ) {
+        if (oldText == newText) return
+        lastLocalEditAtMs = System.currentTimeMillis()
+        hasLocalEditsInSession = true
+
+        val prefix = TvController.commonPrefixLength(oldText, newText)
+        val deleteCount = oldText.length - prefix
+        val added = newText.substring(prefix)
+        trackedTvText = newText
+
+        val hasUnmappableChars = added.any { mapCharToKeyCode(it) == null }
+        if (hasUnmappableChars && hasConfirmedImeSession) {
+            val currentIme = imeCounter.get()
+            val currentField = fieldCounter.get().coerceAtLeast(0)
+            val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
+                start = prefix,
+                end = oldText.length,
+                value = added,
+                imeCounter = currentIme,
+                fieldCounter = currentField,
+                insert = 0
+            )
+            synchronized(out) {
+                try {
+                    ProtobufWire.writeFramedMessage(out, batchEdit)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error committing Unicode IME text: ${e.message}")
+                    _connectionState.value = ConnectionState.Disconnected
+                }
+            }
+            return
+        }
+
+        // Standard ASCII text: RemoteKeyInject works reliably across all Android TV apps & keyboards
+        if (deleteCount > 0) {
+            sendDelKeys(out, deleteCount, delayMs = delDelayMs)
+        }
+        if (added.isNotEmpty()) {
+            sendStringViaKeyCodes(out, added, charDelayMs = paceDelayMs, shiftDelayMs = (paceDelayMs / 2L).coerceAtMost(10L))
+        }
+    }
+
+    private fun sendDelKeys(out: OutputStream, count: Int, delayMs: Long = 12L) {
         if (count <= 0) return
         synchronized(out) {
             try {
                 repeat(count) { idx ->
                     val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
                     ProtobufWire.writeFramedMessage(out, msg)
-                    if (idx + 1 < count) {
-                        Thread.sleep(12L)
+                    if (idx + 1 < count && delayMs > 0L) {
+                        Thread.sleep(delayMs)
                     }
                 }
             } catch (e: Exception) {
@@ -1161,7 +1214,12 @@ class AndroidTvController(
         }
     }
 
-    private fun sendStringViaKeyCodes(out: OutputStream, text: String) {
+    private fun sendStringViaKeyCodes(
+        out: OutputStream,
+        text: String,
+        charDelayMs: Long = 16L,
+        shiftDelayMs: Long = 6L
+    ) {
         if (text.isEmpty()) return
         synchronized(out) {
             try {
@@ -1170,15 +1228,15 @@ class AndroidTvController(
                     val (keyCode, needsShift) = mapping
                     if (needsShift) {
                         ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(KEYCODE_SHIFT_LEFT, direction = 1))
-                        Thread.sleep(6L)
+                        if (shiftDelayMs > 0L) Thread.sleep(shiftDelayMs)
                     }
                     ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(keyCode, direction = 3))
                     if (needsShift) {
-                        Thread.sleep(6L)
+                        if (shiftDelayMs > 0L) Thread.sleep(shiftDelayMs)
                         ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(KEYCODE_SHIFT_LEFT, direction = 2))
                     }
-                    if (idx + 1 < text.length) {
-                        Thread.sleep(16L)
+                    if (idx + 1 < text.length && charDelayMs > 0L) {
+                        Thread.sleep(charDelayMs)
                     }
                 }
             } catch (e: Exception) {

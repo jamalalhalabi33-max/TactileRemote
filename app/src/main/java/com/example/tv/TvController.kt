@@ -26,6 +26,9 @@ interface TvController {
             sendText(added)
         }
     }
+    fun commitText(oldText: String, newText: String) {
+        sendTextEdit(oldText, newText)
+    }
     fun sendEnter()
     fun setKeyboardActive(active: Boolean)
     fun disconnect()

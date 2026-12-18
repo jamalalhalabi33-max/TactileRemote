@@ -496,4 +496,82 @@ class TactileProtocolTest {
         assertEquals("CERT_B64_TEST", cert)
         assertEquals("KEY_B64_TEST", key)
     }
+
+    // 17. Android TV Send-button ASCII commit emits exact RemoteKeyInject frames (DEL + Shift + chars)
+    @Test
+    fun testAndroidTvCommitTextAsciiKeyInject() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = TvStorage(context)
+        val dev = TvDevice("atv_192.168.1.90", "MiTV-AESP0", "192.168.1.90", TvBrand.ANDROID_TV, clientKey = "paired")
+        val controller = AndroidTvController(dev, storage)
+
+        try {
+            val out = ByteArrayOutputStream()
+            // Replacing "hi" -> "hA" should send 1 KEYCODE_DEL (67), SHIFT_LEFT down (59,1), 'A' (29,3), SHIFT_LEFT up (59,2)
+            controller.commitTextTo(out, oldText = "hi", newText = "hA", paceDelayMs = 0L, delDelayMs = 0L)
+
+            val input = java.io.ByteArrayInputStream(out.toByteArray())
+            val frames = mutableListOf<ByteArray>()
+            while (input.available() > 0) {
+                frames.add(ProtobufWire.readFramedMessage(input))
+            }
+
+            assertEquals(4, frames.size)
+            org.junit.Assert.assertArrayEquals(ProtobufWire.encodeRemoteKeyInject(67, direction = 3), frames[0]) // KEYCODE_DEL
+            org.junit.Assert.assertArrayEquals(ProtobufWire.encodeRemoteKeyInject(59, direction = 1), frames[1]) // SHIFT_LEFT down
+            org.junit.Assert.assertArrayEquals(ProtobufWire.encodeRemoteKeyInject(29, direction = 3), frames[2]) // KEYCODE_A short
+            org.junit.Assert.assertArrayEquals(ProtobufWire.encodeRemoteKeyInject(59, direction = 2), frames[3]) // SHIFT_LEFT up
+        } finally {
+            controller.disconnect()
+        }
+    }
+
+    // 18. Android TV Send-button Unicode commit uses atomic RemoteImeBatchEdit with detected IME counters
+    @Test
+    fun testAndroidTvCommitTextUnicodeImeBatchEdit() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = TvStorage(context)
+        val dev = TvDevice("atv_192.168.1.91", "MiTV-AESP0", "192.168.1.91", TvBrand.ANDROID_TV, clientKey = "paired")
+        val controller = AndroidTvController(dev, storage)
+
+        try {
+            // Simulate Android TV input detection reporting app_info.counter=3 and field_counter=7
+            val appInfoBos = ByteArrayOutputStream().apply {
+                ProtobufWire.writeInt32Field(this, 1, 3)
+                ProtobufWire.writeStringField(this, 10, "Search")
+            }
+            val statusBos = ByteArrayOutputStream().apply {
+                ProtobufWire.writeInt32Field(this, 1, 7)
+                ProtobufWire.writeStringField(this, 2, "")
+                ProtobufWire.writeInt32Field(this, 3, 0)
+                ProtobufWire.writeInt32Field(this, 4, 0)
+            }
+            val keyInjectBos = ByteArrayOutputStream().apply {
+                ProtobufWire.writeMessageField(this, 1, appInfoBos.toByteArray())
+                ProtobufWire.writeMessageField(this, 2, statusBos.toByteArray())
+            }
+            controller.parseImeKeyInject(keyInjectBos.toByteArray())
+            assertTrue(controller.hasConfirmedImeSession)
+
+            val out = ByteArrayOutputStream()
+            controller.commitTextTo(out, oldText = "", newText = "مرحبا", paceDelayMs = 0L, delDelayMs = 0L)
+
+            val input = java.io.ByteArrayInputStream(out.toByteArray())
+            val frame = ProtobufWire.readFramedMessage(input)
+            assertEquals(0, input.available())
+            org.junit.Assert.assertArrayEquals(
+                ProtobufWire.encodeRemoteImeBatchEdit(
+                    start = 0,
+                    end = 0,
+                    value = "مرحبا",
+                    imeCounter = 3,
+                    fieldCounter = 7,
+                    insert = 0
+                ),
+                frame
+            )
+        } finally {
+            controller.disconnect()
+        }
+    }
 }

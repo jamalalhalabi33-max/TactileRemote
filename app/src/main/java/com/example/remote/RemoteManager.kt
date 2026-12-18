@@ -209,6 +209,12 @@ class RemoteManager(
         }
     }
 
+    fun commitText(oldText: String, newText: String) {
+        imeChannel.trySend {
+            activeController?.commitText(oldText, newText)
+        }
+    }
+
     fun sendBackspace(count: Int = 1) {
         imeChannel.trySend {
             activeController?.sendBackspace(count)

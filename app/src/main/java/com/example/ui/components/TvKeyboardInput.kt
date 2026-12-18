@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Keyboard
@@ -121,7 +122,8 @@ fun TvKeyboardInput(
     visible: Boolean,
     remoteManager: RemoteManager,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSendMode: Boolean = false
 ) {
     val isDark = LocalThemeIsDark.current
     val view = LocalView.current
@@ -194,11 +196,7 @@ fun TvKeyboardInput(
         }
     }
 
-    fun submitOnTv() {
-        if (isSubmitting) return
-        isSubmitting = true
-        TactileHaptics.okClick(view)
-        remoteManager.sendEnter()
+    fun resetAndDismiss() {
         syncedText.text = ""
         textValue = TextFieldValue("")
         hasUserEdited = false
@@ -208,9 +206,50 @@ fun TvKeyboardInput(
         onDismiss()
     }
 
+    fun submitOnTv() {
+        if (isSubmitting) return
+        isSubmitting = true
+        TactileHaptics.okClick(view)
+        if (isSendMode) {
+            val baseText = syncedText.text
+            val typedText = textValue.text
+            if (typedText.isNotEmpty() || baseText.isNotEmpty()) {
+                if (typedText != baseText) {
+                    remoteManager.commitText(baseText, typedText)
+                } else {
+                    remoteManager.sendEnter()
+                }
+            } else {
+                remoteManager.sendEnter()
+            }
+        } else {
+            remoteManager.sendEnter()
+        }
+        resetAndDismiss()
+    }
+
     fun triggerBackspace() {
         TactileHaptics.dpadTick(view)
         hasUserEdited = true
+        if (isSendMode) {
+            val current = textValue.text
+            if (current.isNotEmpty()) {
+                val selStart = textValue.selection.start.coerceIn(0, current.length)
+                val selEnd = textValue.selection.end.coerceIn(0, current.length)
+                val nextText = if (selStart != selEnd) {
+                    current.removeRange(minOf(selStart, selEnd), maxOf(selStart, selEnd))
+                } else if (selStart > 0) {
+                    current.removeRange(selStart - 1, selStart)
+                } else {
+                    current.dropLast(1)
+                }
+                val newCursor = if (selStart != selEnd) minOf(selStart, selEnd) else (selStart - 1).coerceAtLeast(0)
+                textValue = TextFieldValue(text = nextText, selection = TextRange(newCursor))
+            } else {
+                remoteManager.sendBackspace(1)
+            }
+            return
+        }
         val current = syncedText.text
         if (current.isNotEmpty()) {
             val selStart = textValue.selection.start.coerceIn(0, current.length)
@@ -467,7 +506,12 @@ fun TvKeyboardInput(
                     ) {
                         if (textValue.text.isEmpty()) {
                             Text(
-                                text = if (session.isPassword) "Enter password on TV..." else "Type to mirror live on TV...",
+                                text = when {
+                                    session.isPassword && isSendMode -> "Enter password to send..."
+                                    session.isPassword -> "Enter password on TV..."
+                                    isSendMode -> "Type text to send to TV..."
+                                    else -> "Type to mirror live on TV..."
+                                },
                                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 16.sp),
                                 color = wellHintText,
                                 maxLines = 1,
@@ -492,12 +536,18 @@ fun TvKeyboardInput(
                         BasicTextField(
                             value = textValue,
                             onValueChange = { newValue ->
-                                val oldText = syncedText.text
                                 val newText = newValue.text
-                                if (oldText != newText) {
-                                    hasUserEdited = true
-                                    syncedText.text = newText
-                                    remoteManager.sendTextEdit(oldText, newText)
+                                if (isSendMode) {
+                                    if (newText != textValue.text) {
+                                        hasUserEdited = true
+                                    }
+                                } else {
+                                    val oldText = syncedText.text
+                                    if (oldText != newText) {
+                                        hasUserEdited = true
+                                        syncedText.text = newText
+                                        remoteManager.sendTextEdit(oldText, newText)
+                                    }
                                 }
                                 textValue = newValue
                             },
@@ -522,10 +572,10 @@ fun TvKeyboardInput(
                                     session.inputType == KeyboardInputType.EMAIL -> KeyboardType.Email
                                     else -> KeyboardType.Text
                                 },
-                                imeAction = if (session.inputType == KeyboardInputType.SEARCH) {
-                                    ImeAction.Search
-                                } else {
-                                    ImeAction.Done
+                                imeAction = when {
+                                    isSendMode -> ImeAction.Send
+                                    session.inputType == KeyboardInputType.SEARCH -> ImeAction.Search
+                                    else -> ImeAction.Done
                                 },
                                 autoCorrectEnabled = false
                             ),
@@ -584,11 +634,15 @@ fun TvKeyboardInput(
                             onClick = {
                                 TactileHaptics.dpadTick(view)
                                 hasUserEdited = true
-                                val current = syncedText.text
-                                if (current.isNotEmpty()) {
-                                    syncedText.text = ""
-                                    remoteManager.sendTextEdit(current, "")
+                                if (isSendMode) {
                                     textValue = TextFieldValue("")
+                                } else {
+                                    val current = syncedText.text
+                                    if (current.isNotEmpty()) {
+                                        syncedText.text = ""
+                                        remoteManager.sendTextEdit(current, "")
+                                        textValue = TextFieldValue("")
+                                    }
                                 }
                             },
                             modifier = Modifier
@@ -601,6 +655,42 @@ fun TvKeyboardInput(
                                 tint = wellIconTint,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+                    }
+
+                    if (isSendMode) {
+                        val canSend = textValue.text != syncedText.text || textValue.text.isNotEmpty()
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    enabled = canSend,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = ripple(bounded = true),
+                                    onClick = { submitOnTv() }
+                                )
+                                .testTag("tv_keyboard_send_button")
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "Send text to TV"
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canSend) AccentBlue else AccentBlue.copy(alpha = 0.35f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
