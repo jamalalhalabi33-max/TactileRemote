@@ -217,10 +217,10 @@ fun TactileScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(
-                    top = statusBarPadding + 28.dp,
+                    top = statusBarPadding + 25.dp,
                     bottom = 20.dp,
-                    start = 20.dp,
-                    end = 20.dp
+                    start = 17.dp,
+                    end = 17.dp
                 ),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -233,23 +233,12 @@ fun TactileScreen(
                         translationY = pillY.value.dp.toPx()
                     }
             ) {
-                // Top-left theme switch button
+                // Top-left theme switch button (48.dp touch target, 42.dp visual circle)
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .size(42.dp)
-                        .shadow(
-                            elevation = if (!isDark) 4.dp else 0.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.05f),
-                            spotColor = Color.Black.copy(alpha = 0.08f)
-                        )
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface)
-                        .then(
-                            if (isDark) Modifier.border(1.dp, DarkBorder, CircleShape)
-                            else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                        )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = remember { ripple(bounded = true) },
@@ -262,12 +251,30 @@ fun TactileScreen(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                        contentDescription = null,
-                        tint = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .shadow(
+                                elevation = if (!isDark) 4.dp else 0.dp,
+                                shape = CircleShape,
+                                ambientColor = Color.Black.copy(alpha = 0.05f),
+                                spotColor = Color.Black.copy(alpha = 0.08f)
+                            )
+                            .clip(CircleShape)
+                            .background(if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface)
+                            .then(
+                                if (isDark) Modifier.border(1.dp, DarkBorder, CircleShape)
+                                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                            contentDescription = null,
+                            tint = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
 
                 // Center: Status Pill (always centered; padded cleanly away from corner circles)
@@ -287,24 +294,8 @@ fun TactileScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .size(42.dp)
-                            .shadow(
-                                elevation = if (!isDark) 4.dp else 0.dp,
-                                shape = CircleShape,
-                                ambientColor = Color.Black.copy(alpha = 0.05f),
-                                spotColor = Color.Black.copy(alpha = 0.08f)
-                            )
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (isMouseMode) AccentBlue
-                                else if (!isDark) LightButtonBase
-                                else MaterialTheme.colorScheme.surface
-                            )
-                            .then(
-                                if (isDark && !isMouseMode) Modifier.border(1.dp, DarkBorder, CircleShape)
-                                else if (!isDark && !isMouseMode) Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                                else Modifier
-                            )
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = remember { ripple(bounded = true) },
@@ -320,16 +311,39 @@ fun TactileScreen(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.NearMe,
-                            contentDescription = null,
-                            tint = if (isMouseMode) Color.White
-                            else if (!isDark) LightButtonIcon
-                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        Box(
                             modifier = Modifier
-                                .size(20.dp)
-                                .graphicsLayer { rotationZ = -45f }
-                        )
+                                .size(42.dp)
+                                .shadow(
+                                    elevation = if (!isDark) 4.dp else 0.dp,
+                                    shape = CircleShape,
+                                    ambientColor = Color.Black.copy(alpha = 0.05f),
+                                    spotColor = Color.Black.copy(alpha = 0.08f)
+                                )
+                                .clip(CircleShape)
+                                .background(
+                                    if (isMouseMode) AccentBlue
+                                    else if (!isDark) LightButtonBase
+                                    else MaterialTheme.colorScheme.surface
+                                )
+                                .then(
+                                    if (isDark && !isMouseMode) Modifier.border(1.dp, DarkBorder, CircleShape)
+                                    else if (!isDark && !isMouseMode) Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                                    else Modifier
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NearMe,
+                                contentDescription = null,
+                                tint = if (isMouseMode) Color.White
+                                else if (!isDark) LightButtonIcon
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer { rotationZ = -45f }
+                            )
+                        }
                     }
                 } else {
                     Box(modifier = Modifier.align(Alignment.CenterEnd)) {
@@ -423,8 +437,8 @@ fun TactileScreen(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(
-                        top = statusBarPadding + 28.dp + 44.dp + 10.dp,
-                        end = 20.dp
+                        top = statusBarPadding + 25.dp + 48.dp + 4.dp,
+                        end = 17.dp
                     )
                     .graphicsLayer {
                         alpha = pillAlpha.value
@@ -473,19 +487,8 @@ private fun KeyboardCircleButton(
 ) {
     Box(
         modifier = modifier
-            .size(42.dp)
-            .shadow(
-                elevation = if (!isDark) 4.dp else 0.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.05f),
-                spotColor = Color.Black.copy(alpha = 0.08f)
-            )
+            .size(48.dp)
             .clip(CircleShape)
-            .background(if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface)
-            .then(
-                if (isDark) Modifier.border(1.dp, DarkBorder, CircleShape)
-                else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-            )
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = remember { ripple(bounded = true) },
@@ -498,11 +501,29 @@ private fun KeyboardCircleButton(
             },
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Rounded.Keyboard,
-            contentDescription = null,
-            tint = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-            modifier = Modifier.size(20.dp)
-        )
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .shadow(
+                    elevation = if (!isDark) 4.dp else 0.dp,
+                    shape = CircleShape,
+                    ambientColor = Color.Black.copy(alpha = 0.05f),
+                    spotColor = Color.Black.copy(alpha = 0.08f)
+                )
+                .clip(CircleShape)
+                .background(if (!isDark) LightButtonBase else MaterialTheme.colorScheme.surface)
+                .then(
+                    if (isDark) Modifier.border(1.dp, DarkBorder, CircleShape)
+                    else Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Keyboard,
+                contentDescription = null,
+                tint = if (!isDark) LightButtonIcon else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                modifier = Modifier.size(20.dp)
+            )
+        }
     }
 }

@@ -1,9 +1,14 @@
 package com.example
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import com.example.model.Key
 import com.example.model.TvBrand
 import com.example.model.TvDevice
+import com.example.storage.TvStorage
+import com.example.tv.AndroidTvController
 import com.example.tv.ProtobufWire
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,11 +19,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import kotlin.math.atan2
 import kotlin.math.sqrt
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [36])
 class TactileProtocolTest {
 
     // 1. D-pad Hit Testing
@@ -119,18 +129,15 @@ class TactileProtocolTest {
             return Pair(isFocused, text)
         }
 
-        // Standard webOS push event when virtual keyboard opens
         val openEvent = """{"currentWidget":{"focus":true,"value":"marvel movie"}}"""
         val (openFocused, openText) = parseImePayload(openEvent)
         assertTrue(openFocused)
         assertEquals("marvel movie", openText)
 
-        // WebOS event when keyboard closes
         val closeEvent = """{"currentWidget":{"focus":false,"value":""}}"""
         val (closeFocused, _) = parseImePayload(closeEvent)
         assertFalse(closeFocused)
 
-        // Flat payload variation
         val flatOpen = """{"focus":true,"value":"hello"}"""
         val (flatFocused, flatText) = parseImePayload(flatOpen)
         assertTrue(flatFocused)
@@ -281,9 +288,14 @@ class TactileProtocolTest {
     // 11. Remote Configure, OK Long Press & IME Batch Edit Encoding
     @Test
     fun testRemoteImeAndConfigureEncoding() {
+        // Verify full feature bitmask includes PING(1), KEY(2), IME(4)
+        assertTrue((ProtobufWire.FEATURES_FULL and 1) == 1)
+        assertTrue((ProtobufWire.FEATURES_FULL and 2) == 2)
+        assertTrue((ProtobufWire.FEATURES_FULL and 4) == 4)
+
         val cfgBytes = ProtobufWire.encodeRemoteConfigure("Tactile", "Android")
         assertTrue(cfgBytes.isNotEmpty())
-        val activeBytes = ProtobufWire.encodeRemoteSetActive(622)
+        val activeBytes = ProtobufWire.encodeRemoteSetActive(ProtobufWire.FEATURES_FULL)
         assertTrue(activeBytes.isNotEmpty())
         val imeBytes = ProtobufWire.encodeRemoteImeBatchEdit(start = 2, end = 5, value = "xyz", imeCounter = 3, fieldCounter = 4)
         assertTrue(imeBytes.isNotEmpty())
@@ -291,7 +303,6 @@ class TactileProtocolTest {
         assertEquals(0xAA, imeBytes[0].toInt() and 0xFF)
         assertEquals(0x01, imeBytes[1].toInt() and 0xFF)
 
-        // OK long press: START_LONG (1) and END_LONG (2) distinct from SHORT (3)
         val okStartLong = ProtobufWire.encodeRemoteKeyInject(23, direction = 1)
         val okEndLong = ProtobufWire.encodeRemoteKeyInject(23, direction = 2)
         val okShort = ProtobufWire.encodeRemoteKeyInject(23, direction = 3)
@@ -299,7 +310,6 @@ class TactileProtocolTest {
         assertFalse(okEndLong.contentEquals(okShort))
         assertFalse(okStartLong.contentEquals(okEndLong))
 
-        // Real-time edit diff helpers
         val prefix = com.example.tv.TvController.commonPrefixLength("hello world", "hello there")
         assertEquals(6, prefix)
         val suffix = com.example.tv.TvController.commonSuffixLength("hello world", "hello wold", prefixLen = 8)
@@ -360,5 +370,130 @@ class TactileProtocolTest {
         assertEquals("Living Room TV", renamed.name)
         assertEquals("Living Room TV", renamed.customName)
         assertEquals("test_key_123", renamed.clientKey)
+    }
+
+    // 14. Android TV TLS/Timeout Error Classification (Never Re-pair on Transient Drops)
+    @Test
+    fun testAndroidTvTransientErrorsNeverTriggerPairing() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = TvStorage(context)
+        val dev = TvDevice("atv_192.168.1.55", "MiTV-AESP0", "192.168.1.55", TvBrand.ANDROID_TV, clientKey = "paired")
+        val controller = AndroidTvController(dev, storage)
+
+        try {
+            val handshakeTimeout = SSLHandshakeException("Read timed out").apply {
+                initCause(SocketTimeoutException("Read timed out"))
+            }
+            assertTrue(controller.isTransientNetworkOrTimeout(handshakeTimeout))
+            assertFalse(controller.isExplicitCertRejection(handshakeTimeout))
+
+            val peerClosed = SSLHandshakeException("Connection closed by peer")
+            assertTrue(controller.isTransientNetworkOrTimeout(peerClosed))
+            assertFalse(controller.isExplicitCertRejection(peerClosed))
+
+            val eofErr = SSLException("SSL handshake aborted").apply {
+                initCause(EOFException("EOF"))
+            }
+            assertTrue(controller.isTransientNetworkOrTimeout(eofErr))
+            assertFalse(controller.isExplicitCertRejection(eofErr))
+
+            val explicitCertAlert = SSLHandshakeException("javax.net.ssl.SSLProtocolException: sslv3 alert bad_certificate")
+            assertFalse(controller.isTransientNetworkOrTimeout(explicitCertAlert))
+            assertTrue(controller.isExplicitCertRejection(explicitCertAlert))
+
+            // Transient refused with port 6467 closed should reconnect silently, not pair
+            assertEquals(
+                AndroidTvController.ConnectFailureAction.RECONNECT_SILENTLY,
+                controller.classifyUnpairedConnectFailure(ConnectException("ECONNREFUSED")) { false }
+            )
+            // Explicit cert alert on unpaired device initiates pairing
+            assertEquals(
+                AndroidTvController.ConnectFailureAction.START_PAIRING,
+                controller.classifyUnpairedConnectFailure(explicitCertAlert) { false }
+            )
+        } finally {
+            controller.disconnect()
+        }
+    }
+
+    // 15. Android TV IME KeyInject app_info.counter Parsing & Echo Protection
+    @Test
+    fun testAndroidTvImeCounterParsingAndZeroEchoProtection() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = TvStorage(context)
+        val dev = TvDevice("atv_192.168.1.56", "MiTV-AESP0", "192.168.1.56", TvBrand.ANDROID_TV, clientKey = "paired")
+        val controller = AndroidTvController(dev, storage)
+
+        try {
+            // Build RemoteAppInfo(counter = 4, label = "YouTube Search")
+            val appInfoBos = ByteArrayOutputStream()
+            ProtobufWire.writeInt32Field(appInfoBos, 1, 4)
+            ProtobufWire.writeStringField(appInfoBos, 10, "YouTube Search")
+
+            // Build RemoteTextFieldStatus(counter_field = 9, value = "", start = 0, end = 0, label = "Search Movies")
+            val statusBos = ByteArrayOutputStream()
+            ProtobufWire.writeInt32Field(statusBos, 1, 9)
+            ProtobufWire.writeStringField(statusBos, 2, "")
+            ProtobufWire.writeInt32Field(statusBos, 3, 0)
+            ProtobufWire.writeInt32Field(statusBos, 4, 0)
+            ProtobufWire.writeStringField(statusBos, 6, "Search Movies")
+
+            val keyInjectBos = ByteArrayOutputStream()
+            ProtobufWire.writeMessageField(keyInjectBos, 1, appInfoBos.toByteArray())
+            ProtobufWire.writeMessageField(keyInjectBos, 2, statusBos.toByteArray())
+
+            controller.parseImeKeyInject(keyInjectBos.toByteArray())
+
+            assertEquals(4, controller.imeCounter.get())
+            assertEquals(9, controller.fieldCounter.get())
+            assertTrue(controller.hasConfirmedImeSession)
+            assertEquals("Search Movies", controller.keyboardSession.value.label)
+
+            // Zero-counter echo from RemoteImeBatchEdit must NOT reset tracked counters to 0
+            val zeroBatchEcho = ByteArrayOutputStream().apply {
+                ProtobufWire.writeInt32Field(this, 1, 0)
+                ProtobufWire.writeInt32Field(this, 2, 0)
+            }.toByteArray()
+            controller.parseImeBatchEdit(zeroBatchEcho)
+            assertEquals(4, controller.imeCounter.get())
+            assertEquals(9, controller.fieldCounter.get())
+        } finally {
+            controller.disconnect()
+        }
+    }
+
+    // 16. Permanent Storage Persistence Across DHCP IP Change + Credential Backup
+    @Test
+    fun testPermanentPairingPersistenceAndDhcpMigration() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = TvStorage(context)
+
+        val pairedAtv = TvDevice(
+            id = "atv_192.168.1.40",
+            name = "MiTV-AESP0",
+            ip = "192.168.1.40",
+            brand = TvBrand.ANDROID_TV,
+            clientKey = "paired",
+            customName = "Bedroom TV"
+        )
+        storage.saveDevice(pairedAtv)
+        storage.saveAtvCredentials("CERT_B64_TEST", "KEY_B64_TEST")
+
+        // Simulate router assigning a new IP via DHCP to the same named TV
+        val dhcpChangedAtv = TvDevice(
+            id = "atv_192.168.1.88",
+            name = "MiTV-AESP0",
+            ip = "192.168.1.88",
+            brand = TvBrand.ANDROID_TV,
+            clientKey = null
+        )
+        val resolved = storage.resolveDevice(dhcpChangedAtv)
+        assertEquals("paired", resolved.clientKey)
+        assertEquals("Bedroom TV", resolved.customName)
+        assertEquals("192.168.1.88", resolved.ip)
+
+        val (cert, key) = storage.getAtvCredentials()
+        assertEquals("CERT_B64_TEST", cert)
+        assertEquals("KEY_B64_TEST", key)
     }
 }

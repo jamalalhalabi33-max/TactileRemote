@@ -12,20 +12,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.math.BigInteger
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
-import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
@@ -34,11 +34,13 @@ import java.security.interfaces.RSAPublicKey
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 
 class AndroidTvController(
     private val device: TvDevice,
-    private val storage: TvStorage
+    private val storage: TvStorage,
+    private val onClientKeyUpdated: (String) -> Unit = {}
 ) : TvController {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -49,8 +51,8 @@ class AndroidTvController(
     private val _keyboardSession = MutableStateFlow(KeyboardSession())
     override val keyboardSession: StateFlow<KeyboardSession> = _keyboardSession.asStateFlow()
 
-    private val imeCounter = AtomicInteger(0)
-    private val fieldCounter = AtomicInteger(0)
+    internal val imeCounter = AtomicInteger(0)
+    internal val fieldCounter = AtomicInteger(0)
     private val keyboardSessionId = AtomicInteger(1)
 
     @Volatile
@@ -60,10 +62,22 @@ class AndroidTvController(
     private var tvConfirmedText: String = ""
 
     @Volatile
-    private var hasConfirmedImeSession: Boolean = false
+    internal var hasConfirmedImeSession: Boolean = false
 
     @Volatile
-    private var hasRepliedRemoteConfigure: Boolean = false
+    private var negotiatedFeatures: Int = ProtobufWire.FEATURES_FULL
+
+    @Volatile
+    private var hasSentConfigure: Boolean = false
+
+    @Volatile
+    private var hasSentSetActive: Boolean = false
+
+    @Volatile
+    private var isPreviouslyPaired: Boolean = !device.clientKey.isNullOrBlank()
+
+    @Volatile
+    private var consecutiveCertAlertCount: Int = 0
 
     @Volatile
     private var lastLocalEditAtMs: Long = 0L
@@ -78,6 +92,7 @@ class AndroidTvController(
     private var commandOut: OutputStream? = null
     private var commandIn: InputStream? = null
     private var readJob: Job? = null
+    private var pairingJob: Job? = null
 
     // For pairing channel
     private var pairingSocket: SSLSocket? = null
@@ -90,6 +105,11 @@ class AndroidTvController(
     @Volatile
     private var isDisposed = false
 
+    internal enum class ConnectFailureAction {
+        START_PAIRING,
+        RECONNECT_SILENTLY
+    }
+
     override suspend fun connect() {
         if (isDisposed) return
         if (_connectionState.value is ConnectionState.Connecting ||
@@ -99,7 +119,9 @@ class AndroidTvController(
             return
         }
         if (com.example.discovery.NetworkUtils.isSelfIp(device.ip)) {
-            _connectionState.value = ConnectionState.Error("Cannot connect to local device IP (${device.ip}). Please select your TV from the device list.")
+            _connectionState.value = ConnectionState.Error(
+                "Cannot connect to local device IP (${device.ip}). Please select your TV from the device list."
+            )
             return
         }
         _connectionState.value = ConnectionState.Connecting
@@ -109,38 +131,131 @@ class AndroidTvController(
             this.sslContext = sslCtx
             this.clientCert = cert
 
-            // Try connecting to command channel port 6466 first
             tryConnectCommandChannel(sslCtx)
+            consecutiveCertAlertCount = 0
         } catch (e: Exception) {
             if (isDisposed) return
-            if (isUnreachableException(e)) {
-                Log.w(TAG, "Android TV unreachable (${e.message}), waiting for reconnect")
-                _connectionState.value = ConnectionState.Disconnected
+            Log.w(TAG, "Command port 6466 connect failed (${e.javaClass.simpleName}: ${e.message})")
+
+            val certAlert = isExplicitCertRejection(e)
+            if (certAlert) {
+                consecutiveCertAlertCount++
             } else {
-                Log.w(TAG, "Command port connect error (${e.javaClass.simpleName}: ${e.message}), initiating pairing")
+                consecutiveCertAlertCount = 0
+            }
+
+            if (isPreviouslyPaired) {
+                // Paired TVs stay paired permanently: never enter pairing on timeouts, EOF, resets, or port 6467 probes.
+                // Only re-pair if the TV itself sends two consecutive explicit TLS certificate rejection alerts.
+                if (certAlert && consecutiveCertAlertCount >= 2) {
+                    Log.w(TAG, "Previously paired TV explicitly rejected client certificate twice; starting re-pairing.")
+                    consecutiveCertAlertCount = 0
+                    startPairing()
+                } else {
+                    _connectionState.value = ConnectionState.Disconnected
+                }
+                return
+            }
+
+            val action = classifyUnpairedConnectFailure(e) {
+                probePortQuick(device.ip, 6467, 1500)
+            }
+            if (action == ConnectFailureAction.START_PAIRING) {
+                Log.i(TAG, "Unpaired TV requires pairing on port 6467.")
                 startPairing()
+            } else {
+                Log.i(TAG, "Android TV unreachable (${e.message}). Waiting for reconnect.")
+                _connectionState.value = ConnectionState.Disconnected
             }
         }
     }
 
-    private fun isUnreachableException(e: Exception): Boolean {
-        if (e is SocketTimeoutException || e is NoRouteToHostException || e is UnknownHostException) {
-            return true
+    internal fun classifyUnpairedConnectFailure(
+        e: Exception,
+        isPairingPortOpen: () -> Boolean
+    ): ConnectFailureAction {
+        if (isExplicitCertRejection(e)) {
+            return ConnectFailureAction.START_PAIRING
         }
-        if (e is SocketException && e !is SSLException) {
-            val msg = e.message ?: ""
-            if (msg.contains("ENETUNREACH", ignoreCase = true) ||
-                msg.contains("EHOSTUNREACH", ignoreCase = true) ||
-                msg.contains("Network is unreachable", ignoreCase = true) ||
-                msg.contains("No route to host", ignoreCase = true)
-            ) {
-                return true
+        if (isTransientNetworkOrTimeout(e)) {
+            val hasConnectRefused = generateSequence<Throwable>(e) { it.cause }.any { cause ->
+                cause is ConnectException ||
+                    cause.message?.contains("ECONNREFUSED", ignoreCase = true) == true ||
+                    cause.message?.contains("Connection refused", ignoreCase = true) == true
+            }
+            return if (hasConnectRefused && isPairingPortOpen()) {
+                ConnectFailureAction.START_PAIRING
+            } else {
+                ConnectFailureAction.RECONNECT_SILENTLY
             }
         }
-        return false
+        return if (e is SSLHandshakeException || e is SSLException) {
+            ConnectFailureAction.START_PAIRING
+        } else {
+            ConnectFailureAction.RECONNECT_SILENTLY
+        }
+    }
+
+    internal fun isExplicitCertRejection(e: Throwable): Boolean {
+        if (isTransientNetworkOrTimeout(e)) return false
+        val chain = generateSequence(e) { it.cause }.toList()
+        return chain.any { t ->
+            val msg = t.message.orEmpty()
+            msg.contains("bad_certificate", ignoreCase = true) ||
+                msg.contains("certificate_unknown", ignoreCase = true) ||
+                msg.contains("unknown_ca", ignoreCase = true) ||
+                msg.contains("certificate_revoked", ignoreCase = true) ||
+                msg.contains("certificate_expired", ignoreCase = true) ||
+                msg.contains("unsupported_certificate", ignoreCase = true) ||
+                msg.contains("access_denied", ignoreCase = true) ||
+                msg.contains("peer not authenticated", ignoreCase = true) ||
+                msg.contains("handshake_failure", ignoreCase = true)
+        }
+    }
+
+    internal fun isTransientNetworkOrTimeout(e: Throwable): Boolean {
+        val chain = generateSequence(e) { it.cause }.toList()
+        return chain.any { t ->
+            if (t is SocketTimeoutException ||
+                t is EOFException ||
+                t is ConnectException ||
+                t is NoRouteToHostException ||
+                t is UnknownHostException
+            ) {
+                return@any true
+            }
+            val msg = t.message.orEmpty()
+            msg.contains("timed out", ignoreCase = true) ||
+                msg.contains("Connection reset", ignoreCase = true) ||
+                msg.contains("Connection closed", ignoreCase = true) ||
+                msg.contains("closed by peer", ignoreCase = true) ||
+                msg.contains("Connection refused", ignoreCase = true) ||
+                msg.contains("ECONNREFUSED", ignoreCase = true) ||
+                msg.contains("ECONNRESET", ignoreCase = true) ||
+                msg.contains("ECONNABORTED", ignoreCase = true) ||
+                msg.contains("ENETUNREACH", ignoreCase = true) ||
+                msg.contains("Software caused connection abort", ignoreCase = true) ||
+                msg.contains("Broken pipe", ignoreCase = true) ||
+                msg.contains("EPIPE", ignoreCase = true) ||
+                msg.contains("Socket closed", ignoreCase = true) ||
+                msg.contains("handshake aborted", ignoreCase = true)
+        }
+    }
+
+    private fun probePortQuick(ip: String, port: Int, timeoutMs: Int): Boolean {
+        return try {
+            java.net.Socket().use { socket ->
+                socket.connect(InetSocketAddress(ip, port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun tryConnectCommandChannel(sslCtx: SSLContext) {
+        readJob?.cancel()
+        readJob = null
         try {
             commandSocket?.close()
         } catch (_: Exception) {}
@@ -148,51 +263,40 @@ class AndroidTvController(
         commandOut = null
         commandIn = null
 
-        // Retry TLS handshake up to 3 times before giving up and triggering pairing.
-        // Transient SSL handshake failures (e.g., TV busy, brief Wi-Fi blip) should not
-        // immediately fall back to the pairing flow, which forces the user to re-enter a code.
-        var lastHandshakeError: Exception? = null
-        repeat(3) { attempt ->
-            if (isDisposed) return
-            try {
-                val socket = sslCtx.socketFactory.createSocket() as SSLSocket
-                socket.tcpNoDelay = true
-                socket.keepAlive = true
-                socket.connect(InetSocketAddress(device.ip, 6466), 2500)
-                socket.soTimeout = 4000
-                socket.startHandshake()
-                // Android TV sends remote_ping_request every ~5s; 12s timeout catches silent Wi-Fi drops quickly
-                socket.soTimeout = 12000
+        val socket = sslCtx.socketFactory.createSocket() as SSLSocket
+        socket.tcpNoDelay = true
+        socket.keepAlive = true
+        socket.connect(InetSocketAddress(device.ip, 6466), 3000)
+        socket.soTimeout = 8000
+        socket.startHandshake()
+        // FEATURE_PING(1) triggers ~5s TV keepalive pings; 45s timeout avoids transient Wi-Fi stalls
+        socket.soTimeout = 45000
 
-                commandSocket = socket
-                commandOut = socket.outputStream
-                commandIn = socket.inputStream
+        commandSocket = socket
+        commandOut = socket.outputStream
+        commandIn = socket.inputStream
 
-                imeCounter.set(0)
-                fieldCounter.set(0)
-                hasRepliedRemoteConfigure = false
-                closeKeyboardSession()
+        imeCounter.set(0)
+        fieldCounter.set(0)
+        negotiatedFeatures = ProtobufWire.FEATURES_FULL
+        hasSentConfigure = true
+        hasSentSetActive = false
+        closeKeyboardSession()
 
-                // Send initial RemoteConfigure; TV's own RemoteConfigure frame is also replied to below
-                val configMsg = ProtobufWire.encodeRemoteConfigure()
-                ProtobufWire.writeFramedMessage(commandOut!!, configMsg)
-
-                _connectionState.value = ConnectionState.Connected
-                startReadLoop()
-                return // Success
-            } catch (e: javax.net.ssl.SSLHandshakeException) {
-                lastHandshakeError = e
-                Log.w(TAG, "TLS handshake failed (attempt ${attempt + 1}/3): ${e.message}")
-                if (attempt < 2) {
-                    try { Thread.sleep(300) } catch (_: InterruptedException) {}
-                }
-            } catch (e: Exception) {
-                // Non-SSL errors (connect timeout, etc.) — don't retry, let caller decide
-                throw e
-            }
+        // Mark paired on successful TLS mutual-auth handshake to port 6466
+        if (!isPreviouslyPaired) {
+            isPreviouslyPaired = true
+            onClientKeyUpdated("paired")
         }
-        // All retries exhausted — rethrow the last SSL handshake error so caller starts pairing
-        throw lastHandshakeError ?: IllegalStateException("TLS handshake failed after 3 attempts")
+
+        // Send initial RemoteConfigure (TV replies with its RemoteConfigure, then we send RemoteSetActive)
+        val configMsg = ProtobufWire.encodeRemoteConfigure(features = ProtobufWire.FEATURES_FULL)
+        synchronized(commandOut!!) {
+            ProtobufWire.writeFramedMessage(commandOut!!, configMsg)
+        }
+
+        _connectionState.value = ConnectionState.Connected
+        startReadLoop()
     }
 
     private fun startReadLoop() {
@@ -228,7 +332,7 @@ class AndroidTvController(
         while (i < frame.size) {
             var tag = 0L
             var tagShift = 0
-            while (i < frame.size) {
+            while (i < frame.size && tagShift < 64) {
                 val b = frame[i++].toInt() and 0xFF
                 tag = tag or ((b and 0x7F).toLong() shl tagShift)
                 if (b and 0x80 == 0) break
@@ -238,18 +342,16 @@ class AndroidTvController(
             val wireType = (tag and 0x07).toInt()
 
             if (wireType == 0) { // Varint
-                var v = 0L
                 var shift = 0
-                while (i < frame.size) {
+                while (i < frame.size && shift < 64) {
                     val b = frame[i++].toInt() and 0xFF
-                    v = v or ((b and 0x7F).toLong() shl shift)
                     if (b and 0x80 == 0) break
                     shift += 7
                 }
             } else if (wireType == 2) { // Length-delimited
                 var len = 0
                 var shift = 0
-                while (i < frame.size) {
+                while (i < frame.size && shift < 32) {
                     val b = frame[i++].toInt() and 0xFF
                     len = len or ((b and 0x7F) shl shift)
                     if (b and 0x80 == 0) break
@@ -261,44 +363,41 @@ class AndroidTvController(
                 }
 
                 if (fieldNum == 1) { // remote_configure
-                    Log.d(TAG, "TV remote_configure received")
-                    if (!hasRepliedRemoteConfigure) {
-                        hasRepliedRemoteConfigure = true
-                        val cfgResp = ProtobufWire.encodeRemoteConfigure()
-                        val actResp = ProtobufWire.encodeRemoteSetActive(622)
-                        synchronized(out) {
-                            ProtobufWire.writeFramedMessage(out, cfgResp)
-                            ProtobufWire.writeFramedMessage(out, actResp)
+                    val cfgBytes = frame.copyOfRange(i, i + len)
+                    val tvCode1 = parseRemoteConfigureFeatures(cfgBytes)
+                    val negotiated = if (tvCode1 > 0) (tvCode1 and ProtobufWire.FEATURES_FULL) else ProtobufWire.FEATURES_FULL
+                    negotiatedFeatures = if (negotiated > 0) negotiated else ProtobufWire.FEATURES_FULL
+                    Log.d(TAG, "TV remote_configure received (tvFeatures=$tvCode1, negotiated=$negotiatedFeatures)")
+
+                    synchronized(out) {
+                        if (!hasSentConfigure) {
+                            hasSentConfigure = true
+                            ProtobufWire.writeFramedMessage(
+                                out,
+                                ProtobufWire.encodeRemoteConfigure(features = negotiatedFeatures)
+                            )
+                        }
+                        if (!hasSentSetActive) {
+                            hasSentSetActive = true
+                            ProtobufWire.writeFramedMessage(
+                                out,
+                                ProtobufWire.encodeRemoteSetActive(negotiatedFeatures)
+                            )
                         }
                     }
                 } else if (fieldNum == 2) { // remote_set_active
-                    val resp = ProtobufWire.encodeRemoteSetActive(622)
                     synchronized(out) {
-                        ProtobufWire.writeFramedMessage(out, resp)
+                        if (!hasSentSetActive) {
+                            hasSentSetActive = true
+                            ProtobufWire.writeFramedMessage(
+                                out,
+                                ProtobufWire.encodeRemoteSetActive(negotiatedFeatures)
+                            )
+                        }
                     }
                 } else if (fieldNum == 8) { // remote_ping_request
-                    var val1 = 1
-                    try {
-                        var p = i
-                        while (p < i + len) {
-                            val tagB = frame[p++].toInt() and 0xFF
-                            val fn = tagB ushr 3
-                            val wt = tagB and 0x07
-                            if (wt == 0) {
-                                var v = 0
-                                var s = 0
-                                while (p < i + len) {
-                                    val b = frame[p++].toInt() and 0xFF
-                                    v = v or ((b and 0x7F) shl s)
-                                    if ((b and 0x80) == 0) break
-                                    s += 7
-                                }
-                                if (fn == 1) val1 = v
-                            } else {
-                                break
-                            }
-                        }
-                    } catch (_: Exception) {}
+                    val pingData = frame.copyOfRange(i, i + len)
+                    val val1 = parsePingRequestVal(pingData)
                     val resp = ProtobufWire.encodeRemotePingResponse(val1)
                     synchronized(out) {
                         ProtobufWire.writeFramedMessage(out, resp)
@@ -312,12 +411,74 @@ class AndroidTvController(
                 } else if (fieldNum == 22) { // remote_ime_show_request
                     val imeData = frame.copyOfRange(i, i + len)
                     parseImeShowRequest(imeData)
+                } else if (fieldNum == 40) { // remote_start
+                    Log.d(TAG, "TV remote_start received")
                 }
                 i += len
+            } else if (wireType == 1) {
+                i += 8
+            } else if (wireType == 5) {
+                i += 4
             } else {
                 break
             }
         }
+    }
+
+    private fun parseRemoteConfigureFeatures(data: ByteArray): Int {
+        var idx = 0
+        while (idx < data.size) {
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = readVarintFromArray(data, idx)
+                    idx = afterVal
+                    if (fieldNum == 1) return v.toInt()
+                }
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val len = lenLong.toInt()
+                    idx = afterLen
+                    if (len < 0 || idx + len > data.size) break
+                    idx += len
+                }
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
+            }
+        }
+        return ProtobufWire.FEATURES_FULL
+    }
+
+    private fun parsePingRequestVal(data: ByteArray): Int {
+        var idx = 0
+        while (idx < data.size) {
+            val (tag, nextIdx) = readVarintFromArray(data, idx)
+            idx = nextIdx
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = readVarintFromArray(data, idx)
+                    idx = afterVal
+                    if (fieldNum == 1) return v.toInt()
+                }
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val len = lenLong.toInt()
+                    idx = afterLen
+                    if (len < 0 || idx + len > data.size) break
+                    idx += len
+                }
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
+            }
+        }
+        return 1
     }
 
     private fun readVarintFromArray(data: ByteArray, startIdx: Int): Pair<Long, Int> {
@@ -333,8 +494,13 @@ class AndroidTvController(
         return Pair(v, idx)
     }
 
+    private data class ParsedAppInfo(
+        val counter: Int?,
+        val label: String?
+    )
+
     internal fun parseImeKeyInject(data: ByteArray) {
-        var appLabel: String? = null
+        var appInfo: ParsedAppInfo? = null
         var statusBytes: ByteArray? = null
 
         var idx = 0
@@ -343,45 +509,46 @@ class AndroidTvController(
             idx = nextIdx
             val fieldNum = (tag ushr 3).toInt()
             val wireType = (tag and 0x07).toInt()
-            if (wireType == 0) {
-                idx = readVarintFromArray(data, idx).second
-            } else if (wireType == 2) {
-                val (lenLong, afterLen) = readVarintFromArray(data, idx)
-                val len = lenLong.toInt()
-                idx = afterLen
-                if (len >= 0 && idx + len <= data.size) {
-                    if (fieldNum == 1) { // app_info (RemoteAppInfo)
-                        appLabel = parseAppInfoLabel(data.copyOfRange(idx, idx + len))
-                    } else if (fieldNum == 2) { // text_field_status (RemoteTextFieldStatus)
-                        statusBytes = data.copyOfRange(idx, idx + len)
+            when (wireType) {
+                0 -> idx = readVarintFromArray(data, idx).second
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val len = lenLong.toInt()
+                    idx = afterLen
+                    if (len >= 0 && idx + len <= data.size) {
+                        if (fieldNum == 1) { // app_info (RemoteAppInfo)
+                            appInfo = parseAppInfo(data.copyOfRange(idx, idx + len))
+                        } else if (fieldNum == 2) { // text_field_status (RemoteTextFieldStatus)
+                            statusBytes = data.copyOfRange(idx, idx + len)
+                        }
+                        idx += len
+                    } else {
+                        break
                     }
-                    idx += len
-                } else {
-                    break
                 }
-            } else if (wireType == 1) {
-                idx += 8
-            } else if (wireType == 5) {
-                idx += 4
-            } else {
-                break
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
             }
         }
 
+        // CRITICAL: RemoteAppInfo.counter (field 1) is the TV's current ime_counter.
+        appInfo?.counter?.let { parsedCounter ->
+            imeCounter.set(parsedCounter)
+        }
+
         if (statusBytes != null) {
-            // Sync active fieldCounter, label, and initialText from RemoteImeKeyInject (field 20) as well
-            // as RemoteImeShowRequest (field 22), since many Android TV builds/apps only emit field 20.
-            // Negative start/end still closes the session via parseTextFieldStatus.
             parseTextFieldStatus(
                 data = statusBytes,
                 isOpen = true,
-                fallbackLabel = appLabel,
+                fallbackLabel = appInfo?.label,
                 allowOpenNewSession = true
             )
         }
     }
 
-    private fun parseAppInfoLabel(data: ByteArray): String? {
+    private fun parseAppInfo(data: ByteArray): ParsedAppInfo {
+        var counter: Int? = null
         var label: String? = null
         var idx = 0
         while (idx < data.size) {
@@ -389,77 +556,73 @@ class AndroidTvController(
             idx = nextIdx
             val fieldNum = (tag ushr 3).toInt()
             val wireType = (tag and 0x07).toInt()
-            if (wireType == 0) {
-                idx = readVarintFromArray(data, idx).second
-            } else if (wireType == 2) {
-                val (lenLong, afterLen) = readVarintFromArray(data, idx)
-                val len = lenLong.toInt()
-                idx = afterLen
-                if (len >= 0 && idx + len <= data.size) {
-                    if (fieldNum == 10) {
-                        label = String(data, idx, len, Charsets.UTF_8).takeIf { it.isNotBlank() }
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = readVarintFromArray(data, idx)
+                    idx = afterVal
+                    if (fieldNum == 1) {
+                        counter = v.toInt()
                     }
-                    idx += len
-                } else {
-                    break
                 }
-            } else {
-                break
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val len = lenLong.toInt()
+                    idx = afterLen
+                    if (len >= 0 && idx + len <= data.size) {
+                        if (fieldNum == 10) {
+                            label = String(data, idx, len, Charsets.UTF_8).takeIf { it.isNotBlank() }
+                        }
+                        idx += len
+                    } else {
+                        break
+                    }
+                }
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
             }
         }
-        return label
+        return ParsedAppInfo(counter = counter, label = label)
     }
 
     internal fun parseImeBatchEdit(data: ByteArray) {
-        var parsedIme = 0
-        var parsedField = 0
-        var hasField = false
+        var parsedIme: Int? = null
+        var parsedField: Int? = null
         var idx = 0
         while (idx < data.size) {
             val (tag, nextIdx) = readVarintFromArray(data, idx)
             idx = nextIdx
             val fieldNum = (tag ushr 3).toInt()
             val wireType = (tag and 0x07).toInt()
-            if (wireType == 0) {
-                val (v, afterVal) = readVarintFromArray(data, idx)
-                idx = afterVal
-                if (fieldNum == 1) parsedIme = v.toInt()
-                if (fieldNum == 2) {
-                    parsedField = v.toInt()
-                    hasField = true
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = readVarintFromArray(data, idx)
+                    idx = afterVal
+                    if (fieldNum == 1) parsedIme = v.toInt()
+                    if (fieldNum == 2) parsedField = v.toInt()
                 }
-            } else if (wireType == 2) {
-                val (lenLong, afterLen) = readVarintFromArray(data, idx)
-                val l = lenLong.toInt()
-                idx = afterLen
-                if (l >= 0 && idx + l <= data.size) {
-                    idx += l
-                } else {
-                    break
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val l = lenLong.toInt()
+                    idx = afterLen
+                    if (l >= 0 && idx + l <= data.size) {
+                        idx += l
+                    } else {
+                        break
+                    }
                 }
-            } else {
-                break
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
             }
         }
-        imeCounter.set(parsedIme)
-        if (hasField) {
+        // Only advance counters if non-zero so stale/empty batch echoes never overwrite valid IME counters
+        if (parsedIme != null && parsedIme > 0) {
+            imeCounter.set(parsedIme)
+        }
+        if (parsedField != null && parsedField > 0) {
             fieldCounter.set(parsedField)
-            if (parsedField > 0) {
-                hasConfirmedImeSession = true
-                // TV sent a valid fieldCounter > 0 via RemoteImeBatchEdit (field 21) —
-                // this confirms an active IME session even if RemoteImeShowRequest (field 22)
-                // or RemoteImeKeyInject (field 20) never arrived. Activate keyboard session.
-                if (!_keyboardSession.value.isActive) {
-                    // Synthesize a minimal text field status to open the session with current text
-                    val statusBos = java.io.ByteArrayOutputStream()
-                    ProtobufWire.writeInt32Field(statusBos, 1, parsedField)
-                    ProtobufWire.writeStringField(statusBos, 2, trackedTvText)
-                    ProtobufWire.writeInt32Field(statusBos, 3, trackedTvText.length)
-                    ProtobufWire.writeInt32Field(statusBos, 4, trackedTvText.length)
-                    ProtobufWire.writeStringField(statusBos, 6, _keyboardSession.value.label.takeIf { it.isNotBlank() } ?: "TV Keyboard")
-                    parseTextFieldStatus(statusBos.toByteArray(), isOpen = true, allowOpenNewSession = true)
-                }
-            }
+            hasConfirmedImeSession = true
         }
     }
 
@@ -472,26 +635,24 @@ class AndroidTvController(
             idx = nextIdx
             val fieldNum = (tag ushr 3).toInt()
             val wireType = (tag and 0x07).toInt()
-            if (wireType == 0) { // Varint
-                val (v, afterVal) = readVarintFromArray(data, idx)
-                idx = afterVal
-                if (fieldNum == 1) {
-                    imeCounter.set(v.toInt())
-                }
-            } else if (wireType == 2) { // Length-delimited
-                val (lenLong, afterLen) = readVarintFromArray(data, idx)
-                val len = lenLong.toInt()
-                idx = afterLen
-                if (len >= 0 && idx + len <= data.size) {
-                    if (fieldNum == 1 || fieldNum == 2) {
-                        statusBytes = data.copyOfRange(idx, idx + len)
+            when (wireType) {
+                0 -> idx = readVarintFromArray(data, idx).second
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val len = lenLong.toInt()
+                    idx = afterLen
+                    if (len >= 0 && idx + len <= data.size) {
+                        if (fieldNum == 2 || fieldNum == 1) {
+                            statusBytes = data.copyOfRange(idx, idx + len)
+                        }
+                        idx += len
+                    } else {
+                        break
                     }
-                    idx += len
-                } else {
-                    break
                 }
-            } else {
-                break
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
             }
         }
 
@@ -530,7 +691,6 @@ class AndroidTvController(
         var hasStart = false
         var hasEnd = false
         var inputTypeFlags = 0
-        var hasInputType = false
 
         var idx = 0
         while (idx < data.size) {
@@ -538,34 +698,38 @@ class AndroidTvController(
             idx = nextIdx
             val fieldNum = (tag ushr 3).toInt()
             val wireType = (tag and 0x07).toInt()
-            if (wireType == 0) {
-                val (v, afterVal) = readVarintFromArray(data, idx)
-                idx = afterVal
-                when (fieldNum) {
-                    1 -> counterVal = v.toInt()
-                    3 -> { startPos = v.toInt(); hasStart = true }
-                    4 -> { endPos = v.toInt(); hasEnd = true }
-                    5 -> { inputTypeFlags = v.toInt(); hasInputType = true }
-                }
-            } else if (wireType == 2) {
-                val (lenLong, afterLen) = readVarintFromArray(data, idx)
-                val len = lenLong.toInt()
-                idx = afterLen
-                if (len >= 0 && idx + len <= data.size) {
-                    if (fieldNum == 2) { // value
-                        text = String(data, idx, len, Charsets.UTF_8)
-                    } else if (fieldNum == 6) { // label
-                        val parsedLabel = String(data, idx, len, Charsets.UTF_8).trim()
-                        if (parsedLabel.isNotEmpty()) {
-                            label = parsedLabel
-                        }
+            when (wireType) {
+                0 -> {
+                    val (v, afterVal) = readVarintFromArray(data, idx)
+                    idx = afterVal
+                    when (fieldNum) {
+                        1 -> counterVal = v.toInt()
+                        3 -> { startPos = v.toInt(); hasStart = true }
+                        4 -> { endPos = v.toInt(); hasEnd = true }
+                        5 -> inputTypeFlags = v.toInt()
                     }
-                    idx += len
-                } else {
-                    break
                 }
-            } else {
-                break
+                2 -> {
+                    val (lenLong, afterLen) = readVarintFromArray(data, idx)
+                    val len = lenLong.toInt()
+                    idx = afterLen
+                    if (len >= 0 && idx + len <= data.size) {
+                        if (fieldNum == 2) { // value
+                            text = String(data, idx, len, Charsets.UTF_8)
+                        } else if (fieldNum == 6) { // label
+                            val parsedLabel = String(data, idx, len, Charsets.UTF_8).trim()
+                            if (parsedLabel.isNotEmpty()) {
+                                label = parsedLabel
+                            }
+                        }
+                        idx += len
+                    } else {
+                        break
+                    }
+                }
+                1 -> idx += 8
+                5 -> idx += 4
+                else -> break
             }
         }
 
@@ -582,7 +746,6 @@ class AndroidTvController(
         val prev = _keyboardSession.value
         val wasActive = prev.isActive
         if (!wasActive && !allowOpenNewSession) {
-            // Do not activate keyboard UI from D-pad focus hover alone
             return
         }
 
@@ -607,7 +770,6 @@ class AndroidTvController(
         lastFieldCounter = counterVal
 
         if (!isNewField && (recentlyTypedLocally || hasLocalEditsInSession)) {
-            // Preserve user's active local composition without clobbering or resetting sessionId
             return
         }
 
@@ -649,8 +811,20 @@ class AndroidTvController(
         }
     }
 
-    private fun startPairing() {
-        scope.launch {
+    override fun triggerPairing() {
+        startPairing()
+    }
+
+    fun startPairing() {
+        pairingJob?.cancel()
+        try {
+            pairingSocket?.close()
+        } catch (_: Exception) {}
+        pairingSocket = null
+        pairingOut = null
+        pairingIn = null
+
+        pairingJob = scope.launch {
             try {
                 _connectionState.value = ConnectionState.Connecting
                 val sslCtx = sslContext ?: AndroidTvCertificateHelper.getOrCreateSslContext(storage).first.also {
@@ -658,7 +832,7 @@ class AndroidTvController(
                 }
                 val socket = sslCtx.socketFactory.createSocket() as SSLSocket
                 socket.tcpNoDelay = true
-                socket.soTimeout = 10000
+                socket.soTimeout = 12000
                 socket.connect(InetSocketAddress(device.ip, 6467), 5000)
                 socket.startHandshake()
 
@@ -710,9 +884,9 @@ class AndroidTvController(
                 pairingSocket = null
                 pairingOut = null
                 pairingIn = null
-                val userMsg = if (e is java.net.ConnectException || e.message?.contains("ECONNREFUSED", ignoreCase = true) == true) {
-                    "Unable to connect to TV at ${device.ip} (pairing port 6467 refused). Ensure the TV is on, connected to the same Wi-Fi, and Google TV remote is active."
-                } else if (e is java.net.SocketTimeoutException) {
+                val userMsg = if (e is ConnectException || e.message?.contains("ECONNREFUSED", ignoreCase = true) == true) {
+                    "Unable to connect to TV at ${device.ip} for pairing. Ensure the TV is on, connected to the same Wi-Fi, and Google TV remote is active."
+                } else if (e is SocketTimeoutException) {
                     "Connection timed out reaching TV at ${device.ip}. Please verify the TV's IP address and Wi-Fi connection."
                 } else {
                     "Pairing failed: ${e.message}"
@@ -731,7 +905,7 @@ class AndroidTvController(
                 return@launch
             }
             try {
-                val cleanCode = code.trim().uppercase()
+                val cleanCode = code.replace(" ", "").replace("-", "").trim().uppercase()
                 if (cleanCode.length != 6 || !cleanCode.matches(Regex("[0-9A-F]{6}"))) {
                     _connectionState.value = ConnectionState.Error("Code must be 6 hex characters (0-9, A-F)")
                     return@launch
@@ -742,8 +916,7 @@ class AndroidTvController(
                 val serverRsa = serverCert?.publicKey as? RSAPublicKey
                     ?: throw IllegalStateException("Server certificate does not contain an RSA public key")
 
-                // Android TV Remote v2 Polo protocol pairing secret computation:
-                // SHA256(client_modulus + client_exponent + server_modulus + server_exponent + pin[2:])
+                // Android TV Remote v2 Polo protocol pairing secret computation
                 val md = MessageDigest.getInstance("SHA-256")
                 md.update(getModulusBytes(clientRsa.modulus))
                 md.update(getExponentBytes(clientRsa.publicExponent))
@@ -769,7 +942,7 @@ class AndroidTvController(
                     throw IllegalStateException("Pairing secret rejected by TV with status $status")
                 }
 
-                Log.d(TAG, "Pairing secret accepted! Reconnecting to command channel on port 6466.")
+                Log.d(TAG, "Pairing secret accepted! Connecting to command channel on port 6466.")
                 try {
                     pairingSocket?.close()
                 } catch (_: Exception) {}
@@ -777,10 +950,33 @@ class AndroidTvController(
                 pairingOut = null
                 pairingIn = null
 
-                delay(250)
+                // Permanently persist pairing status on this device & update RemoteManager immediately
+                isPreviouslyPaired = true
+                consecutiveCertAlertCount = 0
+                storage.saveClientKey(device, "paired")
+                onClientKeyUpdated("paired")
+
                 _connectionState.value = ConnectionState.Connecting
                 val sslCtx = sslContext ?: AndroidTvCertificateHelper.getOrCreateSslContext(storage).first
-                tryConnectCommandChannel(sslCtx)
+                val retryDelays = longArrayOf(450L, 450L, 750L, 1000L)
+                var lastConnectError: Exception? = null
+                var connected = false
+                for (waitMs in retryDelays) {
+                    if (isDisposed) return@launch
+                    delay(waitMs)
+                    try {
+                        tryConnectCommandChannel(sslCtx)
+                        connected = true
+                        break
+                    } catch (ce: Exception) {
+                        lastConnectError = ce
+                        Log.w(TAG, "Post-pairing 6466 connect retry: ${ce.message}")
+                    }
+                }
+                if (!connected && !isDisposed) {
+                    Log.w(TAG, "Post-pairing 6466 delayed readiness (${lastConnectError?.message}); auto-reconnect will finish connecting.")
+                    _connectionState.value = ConnectionState.Disconnected
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error submitting pairing code", e)
                 _connectionState.value = ConnectionState.Error("Wrong pairing code or timeout: ${e.message}")
@@ -868,7 +1064,7 @@ class AndroidTvController(
         val prevText = trackedTvText
         trackedTvText = prevText + text
 
-        if (!hasConfirmedImeSession && !_keyboardSession.value.isActive) {
+        if (!hasConfirmedImeSession) {
             sendStringViaKeyCodes(out, text)
             return
         }
@@ -907,15 +1103,8 @@ class AndroidTvController(
         val replacement = newText.substring(prefix, newText.length - suffix)
         trackedTvText = newText
 
-        if (suffix == 0 && replacement.isEmpty() && replaceEnd > replaceStart) {
-            // Pure deletion at the end -> KEYCODE_DEL works reliably across all Android TV apps
-            val deleteCount = replaceEnd - replaceStart
-            sendDelKeys(out, deleteCount)
-            return
-        }
-
-        if (!hasConfirmedImeSession && !_keyboardSession.value.isActive) {
-            // Fallback for YouTube / Netflix / custom TV keyboards without RemoteImeService
+        if (!hasConfirmedImeSession) {
+            // Non-IME apps (e.g., YouTube / Netflix / manual keyboard without RemoteImeService)
             val deleteCount = oldText.length - prefix
             val addedTail = newText.substring(prefix)
             if (deleteCount > 0) {
@@ -927,7 +1116,13 @@ class AndroidTvController(
             return
         }
 
-        // Pure append or atomic range replacement via RemoteImeBatchEdit [replaceStart, replaceEnd)
+        // Single-char or short trailing backspace works uniformly across TV keyboards;
+        // batch delete via IME for clearing larger ranges, and RemoteImeBatchEdit for insertions/replacements.
+        if (suffix == 0 && replacement.isEmpty() && (replaceEnd - replaceStart) == 1) {
+            sendDelKeys(out, 1)
+            return
+        }
+
         val currentIme = imeCounter.get()
         val currentField = fieldCounter.get().coerceAtLeast(0)
         val batchEdit = ProtobufWire.encodeRemoteImeBatchEdit(
@@ -952,9 +1147,12 @@ class AndroidTvController(
         if (count <= 0) return
         synchronized(out) {
             try {
-                repeat(count) {
+                repeat(count) { idx ->
                     val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
                     ProtobufWire.writeFramedMessage(out, msg)
+                    if (idx + 1 < count) {
+                        Thread.sleep(12L)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Error sending backspace: ${e.message}")
@@ -967,15 +1165,20 @@ class AndroidTvController(
         if (text.isEmpty()) return
         synchronized(out) {
             try {
-                for (ch in text) {
+                for ((idx, ch) in text.withIndex()) {
                     val mapping = mapCharToKeyCode(ch) ?: continue
                     val (keyCode, needsShift) = mapping
                     if (needsShift) {
                         ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(KEYCODE_SHIFT_LEFT, direction = 1))
+                        Thread.sleep(6L)
                     }
                     ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(keyCode, direction = 3))
                     if (needsShift) {
+                        Thread.sleep(6L)
                         ProtobufWire.writeFramedMessage(out, ProtobufWire.encodeRemoteKeyInject(KEYCODE_SHIFT_LEFT, direction = 2))
+                    }
+                    if (idx + 1 < text.length) {
+                        Thread.sleep(16L)
                     }
                 }
             } catch (e: Exception) {
@@ -1035,18 +1238,7 @@ class AndroidTvController(
             val keep = (trackedTvText.length - count).coerceAtLeast(0)
             trackedTvText = trackedTvText.substring(0, keep)
         }
-        // KEYCODE_DEL = 67
-        synchronized(out) {
-            try {
-                repeat(count) {
-                    val msg = ProtobufWire.encodeRemoteKeyInject(keyCode = 67, direction = 3)
-                    ProtobufWire.writeFramedMessage(out, msg)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error sending backspace: ${e.message}")
-                _connectionState.value = ConnectionState.Disconnected
-            }
-        }
+        sendDelKeys(out, count)
     }
 
     override fun sendEnter() {
@@ -1070,6 +1262,7 @@ class AndroidTvController(
 
     override fun disconnect() {
         isDisposed = true
+        pairingJob?.cancel()
         readJob?.cancel()
         try {
             commandSocket?.close()
@@ -1082,7 +1275,8 @@ class AndroidTvController(
         pairingOut = null
         pairingIn = null
         hasConfirmedImeSession = false
-        hasRepliedRemoteConfigure = false
+        hasSentConfigure = false
+        hasSentSetActive = false
         trackedTvText = ""
         tvConfirmedText = ""
         scope.cancel()

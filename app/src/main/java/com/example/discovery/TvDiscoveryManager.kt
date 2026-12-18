@@ -157,7 +157,17 @@ class TvDiscoveryManager(private val context: Context) {
                     if (host.startsWith("fe80", ignoreCase = true) || NetworkUtils.isSelfIp(host)) {
                         return@withContext
                     }
-                    val rawName = resolved.serviceName.ifEmpty { "Android TV" }
+                    val attrs = try {
+                        resolved.attributes
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val txtBt = attrs?.get("bt")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
+                    val txtId = attrs?.get("id")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
+                    val txtFn = attrs?.get("fn")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
+                    val stableUuid = txtBt ?: txtId
+
+                    val rawName = txtFn ?: resolved.serviceName.ifEmpty { "Android TV" }
                     val cleanName = rawName
                         .replace("_androidtvremote2", "", ignoreCase = true)
                         .replace("._tcp", "", ignoreCase = true)
@@ -171,7 +181,8 @@ class TvDiscoveryManager(private val context: Context) {
                             name = cleanName,
                             ip = host,
                             brand = TvBrand.ANDROID_TV,
-                            port = if (resolved.port > 0) resolved.port else 6466
+                            port = 6466,
+                            uuid = stableUuid
                         )
                     )
                 }
@@ -564,26 +575,32 @@ class TvDiscoveryManager(private val context: Context) {
         if (clean.isEmpty()) return@withContext null
 
         coroutineScope {
-            val atvDeferred = async { probePort(clean, 6466, 1200) }
-            val lgTlsDeferred = async { probePort(clean, 3001, 1200) }
-            val lgWsDeferred = async { probePort(clean, 3000, 1200) }
+            val atvCmdDeferred = async { probePort(clean, 6466, 2500) }
+            val atvPairDeferred = async { probePort(clean, 6467, 2500) }
+            val lgTlsDeferred = async { probePort(clean, 3001, 2500) }
+            val lgWsDeferred = async { probePort(clean, 3000, 2500) }
+
+            val atvCmd = atvCmdDeferred.await()
+            val atvPair = atvPairDeferred.await()
+            val lgTls = lgTlsDeferred.await()
+            val lgWs = lgWsDeferred.await()
 
             val dev = when {
-                atvDeferred.await() -> TvDevice(
+                atvCmd || atvPair -> TvDevice(
                     id = "atv_$clean",
                     name = "Android TV",
                     ip = clean,
                     brand = TvBrand.ANDROID_TV,
                     port = 6466
                 )
-                lgTlsDeferred.await() -> TvDevice(
+                lgTls -> TvDevice(
                     id = "lg_$clean",
                     name = "LG webOS TV",
                     ip = clean,
                     brand = TvBrand.LG_WEBOS,
                     port = 3001
                 )
-                lgWsDeferred.await() -> TvDevice(
+                lgWs -> TvDevice(
                     id = "lg_$clean",
                     name = "LG webOS TV",
                     ip = clean,

@@ -281,24 +281,38 @@ class RemoteManager(
                     onClientKeyUpdated = { newKey ->
                         scope.launch {
                             val keyOrNull = if (newKey.isEmpty()) null else newKey
-                            val latestDevice = _currentDevice.value ?: effectiveDevice
-                            _currentDevice.value = latestDevice.copy(clientKey = keyOrNull)
-                            storage.saveClientKey(latestDevice, keyOrNull)
+                            val updatedTarget = effectiveDevice.copy(clientKey = keyOrNull)
+                            storage.saveClientKey(updatedTarget, keyOrNull)
+                            val currentDev = _currentDevice.value
+                            if (currentDev != null && currentDev.id == effectiveDevice.id) {
+                                _currentDevice.value = currentDev.copy(clientKey = keyOrNull)
+                            }
                         }
                     },
                     onPortResolved = { port ->
                         scope.launch {
-                            val latestDevice = _currentDevice.value ?: effectiveDevice
-                            if (latestDevice.port != port) {
-                                _currentDevice.value = latestDevice.copy(port = port)
+                            storage.saveResolvedPort(effectiveDevice, port)
+                            val currentDev = _currentDevice.value
+                            if (currentDev != null && currentDev.id == effectiveDevice.id && currentDev.port != port) {
+                                _currentDevice.value = currentDev.copy(port = port)
                             }
-                            storage.saveResolvedPort(latestDevice, port)
                         }
                     }
                 )
                 TvBrand.ANDROID_TV -> AndroidTvController(
                     device = effectiveDevice,
-                    storage = storage
+                    storage = storage,
+                    onClientKeyUpdated = { newKey ->
+                        scope.launch {
+                            val keyOrNull = if (newKey.isEmpty()) null else newKey
+                            val updatedTarget = effectiveDevice.copy(clientKey = keyOrNull)
+                            storage.saveClientKey(updatedTarget, keyOrNull)
+                            val currentDev = _currentDevice.value
+                            if (currentDev != null && currentDev.id == effectiveDevice.id) {
+                                _currentDevice.value = currentDev.copy(clientKey = keyOrNull)
+                            }
+                        }
+                    }
                 )
             }
             activeController = controller
@@ -381,6 +395,15 @@ class RemoteManager(
         activeController?.submitPairingCode(code)
     }
 
+    fun triggerPairing() {
+        val controller = activeController
+        if (controller != null) {
+            controller.triggerPairing()
+        } else {
+            _currentDevice.value?.let { selectDevice(it) }
+        }
+    }
+
     fun onResume() {
         if (isManuallyDisconnected) return
         val state = _connectionState.value
@@ -389,6 +412,15 @@ class RemoteManager(
             activeController?.let {
                 scope.launch { it.connect() }
             }
+        }
+    }
+
+    suspend fun forgetDevice(device: TvDevice) {
+        storage.removeDevice(device.id)
+        val current = _currentDevice.value
+        if (current != null && (current.id == device.id || current.ip == device.ip)) {
+            disconnect()
+            _currentDevice.value = null
         }
     }
 

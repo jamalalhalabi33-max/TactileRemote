@@ -2,6 +2,8 @@ package com.example.tv
 
 import android.util.Base64
 import com.example.storage.TvStorage
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
@@ -9,7 +11,6 @@ import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
-import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.cert.CertificateFactory
@@ -20,11 +21,9 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-
 object AndroidTvCertificateHelper {
     private val cacheMutex = Mutex()
+
     @Volatile
     private var cachedContextPair: Pair<SSLContext, X509Certificate>? = null
 
@@ -33,22 +32,36 @@ object AndroidTvCertificateHelper {
         return cacheMutex.withLock {
             cachedContextPair?.let { return@withLock it }
             val (certB64, keyB64) = storage.getAtvCredentials()
+            var loadedKeyPair: KeyPair? = null
+            var loadedCert: X509Certificate? = null
+
+            if (!certB64.isNullOrBlank() && !keyB64.isNullOrBlank()) {
+                try {
+                    val keyBytes = Base64.decode(keyB64, Base64.DEFAULT)
+                    val certBytes = Base64.decode(certB64, Base64.DEFAULT)
+                    val kf = KeyFactory.getInstance("RSA")
+                    val privKey = kf.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+                    val cf = CertificateFactory.getInstance("X.509")
+                    val cert = cf.generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+                    loadedCert = cert
+                    loadedKeyPair = KeyPair(cert.publicKey, privKey)
+                } catch (_: Exception) {
+                    loadedKeyPair = null
+                    loadedCert = null
+                }
+            }
+
             val keyPair: KeyPair
             val cert: X509Certificate
-
-            if (certB64 != null && keyB64 != null) {
-                val keyBytes = Base64.decode(keyB64, Base64.DEFAULT)
-                val certBytes = Base64.decode(certB64, Base64.DEFAULT)
-                val kf = KeyFactory.getInstance("RSA")
-                val privKey = kf.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
-                val cf = CertificateFactory.getInstance("X.509")
-                cert = cf.generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
-                keyPair = KeyPair(cert.publicKey, privKey)
+            if (loadedKeyPair != null && loadedCert != null) {
+                keyPair = loadedKeyPair
+                cert = loadedCert
             } else {
                 val kpg = KeyPairGenerator.getInstance("RSA")
                 kpg.initialize(2048, SecureRandom())
                 keyPair = kpg.generateKeyPair()
-                cert = generateSelfSignedCertificate(keyPair)
+                val uniqueCn = "Tactile-" + java.util.UUID.randomUUID().toString().replace("-", "").take(8)
+                cert = generateSelfSignedCertificate(keyPair, uniqueCn)
                 storage.saveAtvCredentials(
                     certDerB64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP),
                     keyDerB64 = Base64.encodeToString(keyPair.private.encoded, Base64.NO_WRAP)
@@ -78,8 +91,8 @@ object AndroidTvCertificateHelper {
         }
     }
 
-    private fun generateSelfSignedCertificate(keyPair: KeyPair): X509Certificate {
-        val tbsCert = createTbsCertificate(keyPair)
+    internal fun generateSelfSignedCertificate(keyPair: KeyPair, cn: String = "Tactile-Client"): X509Certificate {
+        val tbsCert = createTbsCertificate(keyPair, cn)
         val sig = Signature.getInstance("SHA256withRSA").apply {
             initSign(keyPair.private)
             update(tbsCert)
@@ -101,13 +114,14 @@ object AndroidTvCertificateHelper {
         return cf.generateCertificate(ByteArrayInputStream(certBos.toByteArray())) as X509Certificate
     }
 
-    private fun createTbsCertificate(keyPair: KeyPair): ByteArray {
+    private fun createTbsCertificate(keyPair: KeyPair, cn: String): ByteArray {
         val bos = ByteArrayOutputStream()
         // Version [0] EXPLICIT INTEGER 2 (v3)
         bos.write(byteArrayOf(0xA0.toByte(), 0x03, 0x02, 0x01, 0x02))
 
-        // Serial Number: INTEGER
-        val serialBytes = BigInteger.valueOf(System.currentTimeMillis()).toByteArray()
+        // Serial Number: positive INTEGER
+        val serial = BigInteger(63, SecureRandom()).max(BigInteger.ONE)
+        val serialBytes = serial.toByteArray()
         bos.write(0x02)
         writeLength(bos, serialBytes.size)
         bos.write(serialBytes)
@@ -115,16 +129,16 @@ object AndroidTvCertificateHelper {
         // Signature AlgorithmIdentifier (sha256WithRSAEncryption: 1.2.840.113549.1.1.11)
         writeSha256WithRsaAlgorithmId(bos)
 
-        // Issuer: CN=atvremote
-        val nameBytes = createSubjectName("atvremote")
+        // Issuer: unique client CN
+        val nameBytes = createSubjectName(cn)
         bos.write(nameBytes)
 
-        // Validity: UTCTime 20240101000000Z to 20400101000000Z
+        // Validity: UTCTime 2024-01-01 to 2049-12-31
         val validityBos = ByteArrayOutputStream()
         validityBos.write(byteArrayOf(0x17, 0x0D))
         validityBos.write("240101000000Z".toByteArray(Charsets.US_ASCII))
         validityBos.write(byteArrayOf(0x17, 0x0D))
-        validityBos.write("400101000000Z".toByteArray(Charsets.US_ASCII))
+        validityBos.write("491231235959Z".toByteArray(Charsets.US_ASCII))
 
         bos.write(0x30)
         writeLength(bos, validityBos.size())

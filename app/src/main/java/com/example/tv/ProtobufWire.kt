@@ -5,6 +5,8 @@ import java.io.InputStream
 import java.io.OutputStream
 
 object ProtobufWire {
+    const val FEATURES_FULL = 639 // PING(1) | KEY(2) | IME(4) | VOICE(8) | 16 | POWER(32) | VOLUME(64) | APP_LINK(512)
+
     fun writeVarint(out: OutputStream, value: Long) {
         var v = value
         while (v and 0x7FL.inv() != 0L) {
@@ -58,13 +60,17 @@ object ProtobufWire {
     fun encodeRemoteKeyInject(keyCode: Int, direction: Int = 3): ByteArray {
         val keyInjectBos = ByteArrayOutputStream()
         writeInt32Field(keyInjectBos, 1, keyCode)
-        writeInt32Field(keyInjectBos, 2, direction) // 3 = SHORT
+        writeInt32Field(keyInjectBos, 2, direction) // 1 = START_LONG/DOWN, 2 = END_LONG/UP, 3 = SHORT
         val msgBos = ByteArrayOutputStream()
         writeMessageField(msgBos, 10, keyInjectBos.toByteArray()) // field 10 = remote_key_inject
         return msgBos.toByteArray()
     }
 
-    fun encodeRemoteConfigure(model: String = "Tactile", make: String = "Tactile"): ByteArray {
+    fun encodeRemoteConfigure(
+        model: String = "Tactile",
+        make: String = "Tactile",
+        features: Int = FEATURES_FULL
+    ): ByteArray {
         val devInfoBos = ByteArrayOutputStream()
         writeStringField(devInfoBos, 1, model)
         writeStringField(devInfoBos, 2, make)
@@ -73,14 +79,14 @@ object ProtobufWire {
         writeStringField(devInfoBos, 5, "atvremote") // package_name = "atvremote"
         writeStringField(devInfoBos, 6, "1.0.0")     // app_version = "1.0.0"
         val configBos = ByteArrayOutputStream()
-        writeInt32Field(configBos, 1, 622)
+        writeInt32Field(configBos, 1, features)
         writeMessageField(configBos, 2, devInfoBos.toByteArray())
         val msgBos = ByteArrayOutputStream()
         writeMessageField(msgBos, 1, configBos.toByteArray()) // field 1 = remote_configure
         return msgBos.toByteArray()
     }
 
-    fun encodeRemoteSetActive(active: Int = 622): ByteArray {
+    fun encodeRemoteSetActive(active: Int = FEATURES_FULL): ByteArray {
         val activeBos = ByteArrayOutputStream()
         writeInt32Field(activeBos, 1, active)
         val msgBos = ByteArrayOutputStream()
@@ -140,7 +146,7 @@ object ProtobufWire {
         while (idx < data.size) {
             var tag = 0L
             var shift = 0
-            while (idx < data.size) {
+            while (idx < data.size && shift < 64) {
                 val b = data[idx++].toInt() and 0xFF
                 tag = tag or ((b and 0x7F).toLong() shl shift)
                 if (b and 0x80 == 0) break
@@ -151,7 +157,7 @@ object ProtobufWire {
             if (wireType == 0) { // Varint
                 var v = 0L
                 shift = 0
-                while (idx < data.size) {
+                while (idx < data.size && shift < 64) {
                     val b = data[idx++].toInt() and 0xFF
                     v = v or ((b and 0x7F).toLong() shl shift)
                     if (b and 0x80 == 0) break
@@ -163,12 +169,13 @@ object ProtobufWire {
             } else if (wireType == 2) { // Length-delimited
                 var len = 0
                 shift = 0
-                while (idx < data.size) {
+                while (idx < data.size && shift < 32) {
                     val b = data[idx++].toInt() and 0xFF
                     len = len or ((b and 0x7F) shl shift)
                     if (b and 0x80 == 0) break
                     shift += 7
                 }
+                if (len < 0 || idx + len > data.size) break
                 idx += len
             } else if (wireType == 1) { // 64-bit fixed
                 idx += 8

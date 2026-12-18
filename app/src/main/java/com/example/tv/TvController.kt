@@ -30,6 +30,7 @@ interface TvController {
     fun setKeyboardActive(active: Boolean)
     fun disconnect()
     fun submitPairingCode(code: String) {}
+    fun triggerPairing() {}
 
     // Pointer / Mouse Control (LG Magic Remote style)
     fun sendPointerMove(dx: Float, dy: Float, down: Boolean = false) {}

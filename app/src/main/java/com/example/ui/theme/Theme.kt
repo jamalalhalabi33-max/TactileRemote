@@ -8,7 +8,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
@@ -42,8 +41,6 @@ fun TactileTheme(
     if (!view.isInEditMode) {
         LaunchedEffect(darkTheme) {
             val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
-            window.statusBarColor = if (darkTheme) DarkBackground.toArgb() else LightGradientTop.toArgb()
-            window.navigationBarColor = if (darkTheme) DarkBackground.toArgb() else LightGradientBottom.toArgb()
             WindowCompat.getInsetsController(window, view).apply {
                 isAppearanceLightStatusBars = !darkTheme
                 isAppearanceLightNavigationBars = !darkTheme

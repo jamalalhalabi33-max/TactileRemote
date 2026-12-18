@@ -227,7 +227,7 @@ fun TvKeyboardInput(
             remoteManager.sendTextEdit(current, nextText)
             textValue = TextFieldValue(text = nextText, selection = TextRange(newCursor))
         } else {
-            // Works even when TV field has pre-existing characters (e.g. LG webOS)
+            // Works even when TV field has pre-existing characters (e.g. LG webOS or Gboard)
             remoteManager.sendBackspace(1)
         }
     }
@@ -258,6 +258,12 @@ fun TvKeyboardInput(
             val cardSurface = if (isDark) DarkSurface else LightSurface
             val cardText = if (isDark) DarkText else LightButtonIcon
             val cardBorder = if (isDark) DarkBorder else LightBorder
+
+            // Crisp dark ink on pure white well in light mode; bright ink on dark well in dark mode
+            val wellBg = if (isDark) Color(0xFF101013) else Color(0xFFFFFFFF)
+            val wellText = if (isDark) DarkText else Color(0xFF18181B)
+            val wellHintText = if (isDark) DarkText.copy(alpha = 0.42f) else Color(0xFF71717A)
+            val wellIconTint = if (isDark) DarkText.copy(alpha = 0.72f) else Color(0xFF52525B)
 
             Column(
                 modifier = Modifier
@@ -294,7 +300,7 @@ fun TvKeyboardInput(
                         indication = null,
                         onClick = {}
                     )
-                    .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 16.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
                     .testTag("tv_keyboard_bar")
             ) {
                 // Header: field label + Backspace + Close
@@ -314,19 +320,19 @@ fun TvKeyboardInput(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .weight(1f)
-                            .padding(start = 4.dp)
+                            .padding(start = 2.dp)
                     )
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    val actionBg = Color.White.copy(alpha = 0.08f)
-                    val actionBorder = Color.White.copy(alpha = 0.10f)
+                    val actionBg = if (isDark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.10f)
+                    val actionBorder = if (isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.14f)
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(0.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        // Tactile hold-to-repeat Backspace button (deletes even when phone field is empty)
+                        // Tactile hold-to-repeat Backspace button (48.dp touch target)
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
@@ -361,7 +367,7 @@ fun TvKeyboardInput(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(38.dp)
                                     .clip(CircleShape)
                                     .background(actionBg)
                                     .border(1.dp, actionBorder, CircleShape),
@@ -370,7 +376,7 @@ fun TvKeyboardInput(
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.Backspace,
                                     contentDescription = null,
-                                    tint = cardText.copy(alpha = 0.85f),
+                                    tint = cardText.copy(alpha = 0.88f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -397,7 +403,7 @@ fun TvKeyboardInput(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(38.dp)
                                     .clip(CircleShape)
                                     .background(actionBg)
                                     .border(1.dp, actionBorder, CircleShape),
@@ -406,7 +412,7 @@ fun TvKeyboardInput(
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = null,
-                                    tint = cardText.copy(alpha = 0.85f),
+                                    tint = cardText.copy(alpha = 0.88f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -418,7 +424,6 @@ fun TvKeyboardInput(
 
                 // Sculpted recessed hardware input well
                 val wellShape = KEYBOARD_WELL_SHAPE
-                val wellBg = if (isDark) Color(0xFF101013) else Color(0xFF151517)
                 val leadingIcon = when {
                     session.isPassword -> Icons.Rounded.Lock
                     session.inputType == KeyboardInputType.SEARCH -> Icons.Rounded.Search
@@ -429,11 +434,10 @@ fun TvKeyboardInput(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(end = 4.dp)
                         .defaultMinSize(minHeight = 52.dp)
                         .clip(wellShape)
                         .background(wellBg)
-                        .border(1.5.dp, AccentBlue.copy(alpha = 0.80f), wellShape)
+                        .border(1.5.dp, AccentBlue.copy(alpha = 0.85f), wellShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -446,7 +450,7 @@ fun TvKeyboardInput(
                                 imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
                             }
                         )
-                        .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                        .padding(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -465,7 +469,7 @@ fun TvKeyboardInput(
                             Text(
                                 text = if (session.isPassword) "Enter password on TV..." else "Type to mirror live on TV...",
                                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 16.sp),
-                                color = cardText.copy(alpha = 0.38f),
+                                color = wellHintText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -499,7 +503,7 @@ fun TvKeyboardInput(
                             },
                             singleLine = true,
                             textStyle = TextStyle(
-                                color = cardText,
+                                color = wellText,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Medium
                             ),
@@ -569,7 +573,7 @@ fun TvKeyboardInput(
                             Icon(
                                 imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                 contentDescription = if (passwordVisible) "Hide password" else "Show password",
-                                tint = cardText.copy(alpha = 0.65f),
+                                tint = wellIconTint,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -594,7 +598,7 @@ fun TvKeyboardInput(
                             Icon(
                                 imageVector = Icons.Rounded.Cancel,
                                 contentDescription = "Clear text",
-                                tint = cardText.copy(alpha = 0.55f),
+                                tint = wellIconTint,
                                 modifier = Modifier.size(18.dp)
                             )
                         }

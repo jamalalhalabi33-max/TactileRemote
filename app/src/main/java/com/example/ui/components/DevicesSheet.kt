@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -364,17 +365,22 @@ fun DevicesSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                             IconButton(
                                 onClick = onDismiss,
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.08f))
+                                modifier = Modifier.size(48.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Close",
-                                    tint = if (isDark) DarkText.copy(alpha = 0.8f) else LightButtonIcon.copy(alpha = 0.8f),
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.08f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Close",
+                                        tint = if (isDark) DarkText.copy(alpha = 0.8f) else LightButtonIcon.copy(alpha = 0.8f),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -440,17 +446,15 @@ fun DevicesSheet(
                                     },
                                     onForget = {
                                         scope.launch {
-                                            remoteManager.storage.removeDevice(device.id)
-                                            if (currentDevice?.id == device.id) {
-                                                remoteManager.disconnect()
-                                            }
+                                            remoteManager.forgetDevice(device)
                                         }
                                     },
                                     onRename = {
                                         deviceToRename = device
                                         renameText = device.name
                                     },
-                                    onSubmitPairing = { code -> remoteManager.submitPairingCode(code) }
+                                    onSubmitPairing = { code -> remoteManager.submitPairingCode(code) },
+                                    onTriggerPairing = { remoteManager.triggerPairing() }
                                 )
                             }
                             item(key = "manual_ip_toggle", contentType = "manual_ip_toggle") {
@@ -541,7 +545,7 @@ fun DevicesSheet(
                                                 userSelectedDeviceId = probed.id
                                                 remoteManager.selectDevice(probed)
                                             } else {
-                                                manualIpError = "No supported TV responded at $manualIpText on ports 6466 or 3001/3000."
+                                                manualIpError = "No supported TV responded at $manualIpText on ports 6466/6467 (Android TV) or 3001/3000 (LG webOS)."
                                             }
                                         }
                                     }
@@ -645,7 +649,8 @@ private fun DeviceRow(
     onSelect: () -> Unit,
     onForget: () -> Unit,
     onRename: () -> Unit,
-    onSubmitPairing: (String) -> Unit
+    onSubmitPairing: (String) -> Unit,
+    onTriggerPairing: () -> Unit
 ) {
     val isDark = LocalThemeIsDark.current
     val isSuccess = isSelected && connectionState is ConnectionState.Connected
@@ -691,7 +696,7 @@ private fun DeviceRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp),
+                .defaultMinSize(minHeight = 48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -722,18 +727,15 @@ private fun DeviceRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
                     IconButton(
                         onClick = onRename,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .testTag("rename_button_${device.ip}")
+                        modifier = Modifier.testTag("rename_button_${device.ip}")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Edit,
                             contentDescription = "Rename ${device.name}",
                             tint = textColor.copy(alpha = 0.55f),
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                     if (isPinned) {
@@ -818,6 +820,29 @@ private fun DeviceRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error
             )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(
+                    onClick = onTriggerPairing,
+                    modifier = Modifier.testTag("pair_retry_button_${device.ip}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = AccentBlue
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (device.brand == TvBrand.ANDROID_TV) "Pair TV" else "Reconnect",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AccentBlue
+                    )
+                }
+            }
         }
     }
 }
@@ -885,6 +910,9 @@ private fun AndroidTvCodeBoxes(onSubmit: (String) -> Unit) {
             onValueChange = { newText ->
                 val clean = newText.filter { it.isLetterOrDigit() }.take(6).uppercase()
                 codeText = clean
+                if (clean.length < 6) {
+                    hasSubmitted = false
+                }
                 if (clean.length == 6 && !hasSubmitted) {
                     hasSubmitted = true
                     onSubmit(clean)
