@@ -60,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -228,8 +229,10 @@ fun TvKeyboardInput(
         resetAndDismiss()
     }
 
-    fun triggerBackspace() {
-        TactileHaptics.dpadTick(view)
+    fun triggerBackspace(playHaptic: Boolean = true) {
+        if (playHaptic) {
+            TactileHaptics.dpadTick(view)
+        }
         hasUserEdited = true
         if (isSendMode) {
             val current = textValue.text
@@ -270,6 +273,8 @@ fun TvKeyboardInput(
             remoteManager.sendBackspace(1)
         }
     }
+
+    val latestTriggerBackspace by rememberUpdatedState(::triggerBackspace)
 
     AnimatedVisibility(
         visible = visible,
@@ -381,15 +386,15 @@ fun TvKeyboardInput(
                                     role = Role.Button
                                     contentDescription = "Backspace on TV"
                                 }
-                                .pointerInput(session.sessionId) {
+                                .pointerInput(Unit) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false)
                                         down.consume()
-                                        triggerBackspace()
+                                        latestTriggerBackspace(true)
                                         val repeatJob: Job = scope.launch {
                                             delay(360)
                                             while (isActive) {
-                                                triggerBackspace()
+                                                latestTriggerBackspace(false)
                                                 delay(85)
                                             }
                                         }

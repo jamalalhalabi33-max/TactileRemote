@@ -88,6 +88,9 @@ class AndroidTvController(
     @Volatile
     private var hasLocalEditsInSession: Boolean = false
 
+    @Volatile
+    private var pendingCommandSocket: SSLSocket? = null
+    @Volatile
     private var commandSocket: SSLSocket? = null
     private var commandOut: OutputStream? = null
     private var commandIn: InputStream? = null
@@ -131,7 +134,21 @@ class AndroidTvController(
             this.sslContext = sslCtx
             this.clientCert = cert
 
-            tryConnectCommandChannel(sslCtx)
+            try {
+                tryConnectCommandChannel(sslCtx)
+            } catch (firstErr: Exception) {
+                if (isDisposed) return
+                // When rapidly switching between TVs, Android TV's single-slot TLS listener
+                // may take ~200ms to release the prior socket; do 1 quick retry for paired TVs.
+                if (isPreviouslyPaired && !isExplicitCertRejection(firstErr)) {
+                    Log.w(TAG, "Paired TV quick retry after transient failure: ${firstErr.message}")
+                    delay(250L)
+                    if (isDisposed) return
+                    tryConnectCommandChannel(sslCtx)
+                } else {
+                    throw firstErr
+                }
+            }
             consecutiveCertAlertCount = 0
         } catch (e: Exception) {
             if (isDisposed) return
@@ -208,8 +225,7 @@ class AndroidTvController(
                 msg.contains("certificate_expired", ignoreCase = true) ||
                 msg.contains("unsupported_certificate", ignoreCase = true) ||
                 msg.contains("access_denied", ignoreCase = true) ||
-                msg.contains("peer not authenticated", ignoreCase = true) ||
-                msg.contains("handshake_failure", ignoreCase = true)
+                msg.contains("peer not authenticated", ignoreCase = true)
         }
     }
 
@@ -257,6 +273,10 @@ class AndroidTvController(
         readJob?.cancel()
         readJob = null
         try {
+            pendingCommandSocket?.close()
+        } catch (_: Exception) {}
+        pendingCommandSocket = null
+        try {
             commandSocket?.close()
         } catch (_: Exception) {}
         commandSocket = null
@@ -264,14 +284,40 @@ class AndroidTvController(
         commandIn = null
 
         val socket = sslCtx.socketFactory.createSocket() as SSLSocket
-        socket.tcpNoDelay = true
-        socket.keepAlive = true
-        socket.connect(InetSocketAddress(device.ip, 6466), 3000)
-        socket.soTimeout = 8000
-        socket.startHandshake()
-        // FEATURE_PING(1) triggers ~5s TV keepalive pings; 45s timeout avoids transient Wi-Fi stalls
-        socket.soTimeout = 45000
+        pendingCommandSocket = socket
+        try {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(device.ip, 6466), 3000)
+            if (isDisposed) {
+                try { socket.close() } catch (_: Exception) {}
+                return
+            }
+            socket.soTimeout = 8000
+            socket.startHandshake()
+            if (isDisposed) {
+                try { socket.close() } catch (_: Exception) {}
+                return
+            }
+            // FEATURE_PING(1) triggers ~5s TV keepalive pings; 45s timeout avoids transient Wi-Fi stalls
+            socket.soTimeout = 45000
+        } catch (e: Exception) {
+            if (e is SSLException) {
+                try { socket.session?.invalidate() } catch (_: Exception) {}
+            }
+            try { socket.close() } catch (_: Exception) {}
+            if (pendingCommandSocket === socket) {
+                pendingCommandSocket = null
+            }
+            throw e
+        }
 
+        if (isDisposed) {
+            try { socket.close() } catch (_: Exception) {}
+            pendingCommandSocket = null
+            return
+        }
+        pendingCommandSocket = null
         commandSocket = socket
         commandOut = socket.outputStream
         commandIn = socket.inputStream
@@ -1323,9 +1369,11 @@ class AndroidTvController(
         pairingJob?.cancel()
         readJob?.cancel()
         try {
+            pendingCommandSocket?.close()
             commandSocket?.close()
             pairingSocket?.close()
         } catch (_: Exception) {}
+        pendingCommandSocket = null
         commandSocket = null
         commandOut = null
         commandIn = null

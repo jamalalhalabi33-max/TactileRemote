@@ -574,4 +574,143 @@ class TactileProtocolTest {
             controller.disconnect()
         }
     }
+
+    // 19. LG PointerCoalescer integer framing & fractional remainder retention
+    @Test
+    fun testLgPointerCoalescerIntegerFramesAndFractionalRetention() {
+        val coalescer = com.example.tv.LgWebOsController.Companion.PointerCoalescer()
+
+        // Sub-pixel increments must accumulate cleanly without emitting 0/0 frames or dropping precision
+        coalescer.addMove(0.45f, -0.4f, down = false)
+        assertEquals(null, coalescer.drainMoveFrame(100L))
+
+        coalescer.addMove(0.45f, -0.4f, down = false) // total: +0.90, -0.80 -> still < 1.0
+        assertEquals(null, coalescer.drainMoveFrame(105L))
+
+        coalescer.addMove(0.45f, -0.4f, down = false) // total: +1.35, -1.20 -> emits dx:1, dy:-1, retains +0.35, -0.20
+        val frame1 = coalescer.drainMoveFrame(110L)
+        assertEquals("type:move\ndx:1\ndy:-1\ndown:0\n\n", frame1)
+
+        // Adding 0.70 should combine with retained 0.35 (= 1.05) and emit dx:1
+        coalescer.addMove(0.70f, 0f, down = true)
+        val frame2 = coalescer.drainMoveFrame(125L)
+        assertEquals("type:move\ndx:1\ndy:0\ndown:1\n\n", frame2)
+
+        // Two-finger scroll also emits clean integers
+        coalescer.addScroll(0.3f, 2.7f)
+        assertEquals("type:scroll\ndx:0\ndy:2\n\n", coalescer.drainScrollFrame(150L))
+        coalescer.addScroll(0.8f, 0.5f)
+        assertEquals("type:scroll\ndx:1\ndy:1\n\n", coalescer.drainScrollFrame(175L))
+    }
+
+    // 20. Cross-brand pairing retention (LG <-> Android TV <-> LG)
+    @Test
+    fun testCrossBrandPairingRetentionAcrossSwitches() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val storage = TvStorage(context)
+
+        val lgTv = TvDevice(
+            id = "lg_192.168.1.20",
+            name = "[LG] webOS TV OLED",
+            ip = "192.168.1.20",
+            brand = TvBrand.LG_WEBOS,
+            port = 3001,
+            clientKey = "lg_perm_key_abc",
+            uuid = "lg-uuid-1"
+        )
+        val atv = TvDevice(
+            id = "atv_192.168.1.21",
+            name = "Google TV",
+            ip = "192.168.1.21",
+            brand = TvBrand.ANDROID_TV,
+            port = 6466,
+            clientKey = "paired",
+            uuid = "atv-uuid-1"
+        )
+
+        storage.saveDevice(lgTv)
+        storage.saveDevice(atv)
+
+        // Simulate switching back from Android TV to LG via fresh discovery (clientKey = null on discovered model)
+        val lgRediscovered = lgTv.copy(clientKey = null)
+        val lgResolved = storage.resolveDevice(lgRediscovered)
+        assertEquals("lg_perm_key_abc", lgResolved.clientKey)
+        assertEquals(3001, lgResolved.port)
+
+        // Simulate switching back from LG to Android TV via fresh discovery
+        val atvRediscovered = atv.copy(clientKey = null)
+        val atvResolved = storage.resolveDevice(atvRediscovered)
+        assertEquals("paired", atvResolved.clientKey)
+    }
+
+    // 21. LG webOS OK short tap emits ENTER only on release (deferred from press)
+    @Test
+    fun testLgWebOsOkShortTapDefersEnterUntilRelease() = runBlocking {
+        val dev = TvDevice("lg_192.168.1.30", "[LG] webOS TV", "192.168.1.30", TvBrand.LG_WEBOS, clientKey = "k")
+        val controller = com.example.tv.LgWebOsController(dev, onClientKeyUpdated = {})
+        val frames = java.util.Collections.synchronizedList(mutableListOf<String>())
+        controller.testPointerFrameSink = { frames.add(it) }
+
+        try {
+            controller.sendKeyDown(Key.OK)
+            kotlinx.coroutines.delay(80L)
+            assertTrue("OK press must defer ENTER until release or long-press", frames.isEmpty())
+
+            controller.sendKeyUp(Key.OK)
+            assertEquals(listOf("type:button\nname:ENTER\n\n"), frames.toList())
+        } finally {
+            controller.testPointerFrameSink = null
+            controller.disconnect()
+        }
+    }
+
+    // 22. LG webOS OK long click engages pointer down:1 hold without firing premature ENTER, then releases down:0
+    @Test
+    fun testLgWebOsOkLongClickEmitsPointerHoldDownAndRelease() = runBlocking {
+        val dev = TvDevice("lg_192.168.1.31", "[LG] webOS TV", "192.168.1.31", TvBrand.LG_WEBOS, clientKey = "k")
+        val controller = com.example.tv.LgWebOsController(dev, onClientKeyUpdated = {})
+        val frames = java.util.Collections.synchronizedList(mutableListOf<String>())
+        controller.testPointerFrameSink = { frames.add(it) }
+
+        try {
+            controller.sendKeyDown(Key.OK)
+            assertTrue("No frame at press t=0", frames.isEmpty())
+
+            // Wait past OK_LONG_PRESS_THRESHOLD_MS (420ms)
+            kotlinx.coroutines.delay(540L)
+            assertEquals(listOf("type:move\ndx:0\ndy:0\ndown:1\n\n"), frames.toList())
+
+            controller.sendKeyUp(Key.OK)
+            assertEquals(
+                listOf(
+                    "type:move\ndx:0\ndy:0\ndown:1\n\n",
+                    "type:move\ndx:0\ndy:0\ndown:0\n\n"
+                ),
+                frames.toList()
+            )
+            assertFalse("Long click must never emit ENTER button pulse", frames.any { it.contains("name:ENTER") })
+        } finally {
+            controller.testPointerFrameSink = null
+            controller.disconnect()
+        }
+    }
+
+    // 23. LG PointerCoalescer flushes down:0 <-> down:1 transitions immediately even with dx=0, dy=0
+    @Test
+    fun testLgPointerCoalescerEmitsDownStateTransitionsWithZeroMovement() {
+        val coalescer = com.example.tv.LgWebOsController.Companion.PointerCoalescer()
+
+        coalescer.addMove(0f, 0f, down = false)
+        assertEquals(null, coalescer.drainMoveFrame(100L))
+
+        coalescer.addMove(0f, 0f, down = true)
+        assertEquals("type:move\ndx:0\ndy:0\ndown:1\n\n", coalescer.drainMoveFrame(110L))
+
+        // Repeated steady down=true with no motion should not spam frames
+        coalescer.addMove(0f, 0f, down = true)
+        assertEquals(null, coalescer.drainMoveFrame(120L))
+
+        coalescer.addMove(0f, 0f, down = false)
+        assertEquals("type:move\ndx:0\ndy:0\ndown:0\n\n", coalescer.drainMoveFrame(130L))
+    }
 }

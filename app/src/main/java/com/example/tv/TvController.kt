@@ -37,6 +37,7 @@ interface TvController {
 
     // Pointer / Mouse Control (LG Magic Remote style)
     fun sendPointerMove(dx: Float, dy: Float, down: Boolean = false) {}
+    fun sendPointerDown(down: Boolean) {}
     fun sendPointerClick() {}
     fun sendPointerScroll(dx: Float, dy: Float) {}
 

@@ -88,9 +88,9 @@ import kotlinx.coroutines.launch
 fun TactileScreen(
     remoteManager: RemoteManager,
     discoveryManager: TvDiscoveryManager,
+    modifier: Modifier = Modifier,
     isDarkTheme: Boolean = true,
-    onToggleTheme: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onToggleTheme: () -> Unit = {}
 ) {
     val isDark = LocalThemeIsDark.current
     val context = LocalContext.current
@@ -394,6 +394,9 @@ fun TactileScreen(
                             },
                             onPointerScroll = { dx, dy ->
                                 remoteManager.sendPointerScroll(dx, dy)
+                            },
+                            onPointerDown = { down ->
+                                remoteManager.sendPointerDown(down)
                             }
                         )
                     } else {

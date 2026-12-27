@@ -132,63 +132,134 @@ class TvDiscoveryManager(private val context: Context) {
     private suspend fun resolveServiceWithTimeout(nsdManager: NsdManager, serviceInfo: NsdServiceInfo) {
         withContext(Dispatchers.IO) {
             val resolved = withTimeoutOrNull(2500L) {
-                kotlinx.coroutines.suspendCancellableCoroutine<NsdServiceInfo?> { cont ->
-                    try {
-                        nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(service: NsdServiceInfo, errorCode: Int) {
-                                Log.w(TAG, "Resolve failed for ${service.serviceName}: $errorCode")
-                                if (cont.isActive) cont.resume(null, null)
-                            }
-
-                            override fun onServiceResolved(resolved: NsdServiceInfo) {
-                                if (cont.isActive) cont.resume(resolved, null)
-                            }
-                        })
-                    } catch (e: Exception) {
-                        if (cont.isActive) cont.resume(null, null)
-                    }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    resolveServiceApi34(nsdManager, serviceInfo)
+                } else {
+                    resolveServiceLegacy(nsdManager, serviceInfo)
                 }
+            } ?: return@withContext
+
+            val rawHost = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val addrs = resolved.hostAddresses
+                (addrs.firstOrNull { it is java.net.Inet4Address }
+                    ?: addrs.firstOrNull { !it.isLinkLocalAddress }
+                    ?: addrs.firstOrNull())?.hostAddress
+            } else {
+                legacyHostAddress(resolved)
             }
 
-            if (resolved != null) {
-                val rawHost = resolved.host?.hostAddress
-                if (!rawHost.isNullOrEmpty()) {
-                    val host = rawHost.substringBefore("%")
-                    if (host.startsWith("fe80", ignoreCase = true) || NetworkUtils.isSelfIp(host)) {
-                        return@withContext
-                    }
-                    val attrs = try {
-                        resolved.attributes
-                    } catch (_: Exception) {
-                        null
-                    }
-                    val txtBt = attrs?.get("bt")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
-                    val txtId = attrs?.get("id")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
-                    val txtFn = attrs?.get("fn")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
-                    val stableUuid = txtBt ?: txtId
-
-                    val rawName = txtFn ?: resolved.serviceName.ifEmpty { "Android TV" }
-                    val cleanName = rawName
-                        .replace("_androidtvremote2", "", ignoreCase = true)
-                        .replace("._tcp", "", ignoreCase = true)
-                        .replace(".local", "", ignoreCase = true)
-                        .trim()
-                        .ifEmpty { "Android TV" }
-
-                    emitDevice(
-                        TvDevice(
-                            id = "atv_$host",
-                            name = cleanName,
-                            ip = host,
-                            brand = TvBrand.ANDROID_TV,
-                            port = 6466,
-                            uuid = stableUuid
-                        )
-                    )
+            if (!rawHost.isNullOrEmpty()) {
+                val host = rawHost.substringBefore("%")
+                if (host.startsWith("fe80", ignoreCase = true) || NetworkUtils.isSelfIp(host)) {
+                    return@withContext
                 }
+                val attrs = try {
+                    resolved.attributes
+                } catch (_: Exception) {
+                    null
+                }
+                val txtBt = attrs?.get("bt")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
+                val txtId = attrs?.get("id")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
+                val txtFn = attrs?.get("fn")?.let { String(it, Charsets.UTF_8).trim() }?.takeIf { it.isNotEmpty() }
+                val stableUuid = txtBt ?: txtId
+
+                val rawName = txtFn ?: resolved.serviceName.ifEmpty { "Android TV" }
+                val cleanName = rawName
+                    .replace("_androidtvremote2", "", ignoreCase = true)
+                    .replace("._tcp", "", ignoreCase = true)
+                    .replace(".local", "", ignoreCase = true)
+                    .trim()
+                    .ifEmpty { "Android TV" }
+
+                emitDevice(
+                    TvDevice(
+                        id = "atv_$host",
+                        name = cleanName,
+                        ip = host,
+                        brand = TvBrand.ANDROID_TV,
+                        port = 6466,
+                        uuid = stableUuid
+                    )
+                )
             }
         }
     }
+
+    @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private suspend fun resolveServiceApi34(
+        nsdManager: NsdManager,
+        serviceInfo: NsdServiceInfo
+    ): NsdServiceInfo? = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val callback = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                Log.w(TAG, "ServiceInfoCallback registration failed for ${serviceInfo.serviceName}: $errorCode")
+                if (finished.compareAndSet(false, true) && cont.isActive) {
+                    cont.resumeWith(Result.success(null))
+                }
+            }
+
+            override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
+                if (updatedInfo.hostAddresses.isEmpty()) return
+                if (finished.compareAndSet(false, true)) {
+                    try {
+                        nsdManager.unregisterServiceInfoCallback(this)
+                    } catch (_: Exception) {}
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(updatedInfo))
+                    }
+                }
+            }
+
+            override fun onServiceLost() {}
+
+            override fun onServiceInfoCallbackUnregistered() {}
+        }
+
+        cont.invokeOnCancellation {
+            if (finished.compareAndSet(false, true)) {
+                try {
+                    nsdManager.unregisterServiceInfoCallback(callback)
+                } catch (_: Exception) {}
+            }
+        }
+
+        try {
+            nsdManager.registerServiceInfoCallback(
+                serviceInfo,
+                java.util.concurrent.Executor { it.run() },
+                callback
+            )
+        } catch (e: Exception) {
+            if (finished.compareAndSet(false, true) && cont.isActive) {
+                cont.resumeWith(Result.success(null))
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun resolveServiceLegacy(
+        nsdManager: NsdManager,
+        serviceInfo: NsdServiceInfo
+    ): NsdServiceInfo? = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+        try {
+            nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(service: NsdServiceInfo, errorCode: Int) {
+                    Log.w(TAG, "Resolve failed for ${service.serviceName}: $errorCode")
+                    if (cont.isActive) cont.resumeWith(Result.success(null))
+                }
+
+                override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    if (cont.isActive) cont.resumeWith(Result.success(resolved))
+                }
+            })
+        } catch (e: Exception) {
+            if (cont.isActive) cont.resumeWith(Result.success(null))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyHostAddress(resolved: NsdServiceInfo): String? = resolved.host?.hostAddress
 
     private suspend fun runSsdpScan() = withContext(Dispatchers.IO) {
         var socket: DatagramSocket? = null

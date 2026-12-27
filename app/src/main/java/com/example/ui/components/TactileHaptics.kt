@@ -15,7 +15,7 @@ object TactileHaptics {
         } else {
             HapticFeedbackConstants.CLOCK_TICK
         }
-        view.performHapticFeedback(feedback, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+        view.performHapticFeedback(feedback)
     }
 
     fun okClick(view: View) {
@@ -24,23 +24,20 @@ object TactileHaptics {
         } else {
             HapticFeedbackConstants.CONTEXT_CLICK
         }
-        view.performHapticFeedback(feedback, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+        view.performHapticFeedback(feedback)
     }
 
     fun backDoubleTick(view: View, scope: CoroutineScope) {
         val feedback = HapticFeedbackConstants.KEYBOARD_TAP
-        view.performHapticFeedback(feedback, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+        view.performHapticFeedback(feedback)
         scope.launch(Dispatchers.Main) {
             delay(75)
-            view.performHapticFeedback(feedback, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+            view.performHapticFeedback(feedback)
         }
     }
 
     fun volumeTick(view: View) {
-        view.performHapticFeedback(
-            HapticFeedbackConstants.KEYBOARD_TAP,
-            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-        )
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
     fun muteHeavyClick(view: View) {
@@ -49,13 +46,10 @@ object TactileHaptics {
         } else {
             HapticFeedbackConstants.LONG_PRESS
         }
-        view.performHapticFeedback(feedback, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING)
+        view.performHapticFeedback(feedback)
     }
 
     fun longPress(view: View) {
-        view.performHapticFeedback(
-            HapticFeedbackConstants.LONG_PRESS,
-            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-        )
+        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 }

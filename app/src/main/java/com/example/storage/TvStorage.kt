@@ -435,7 +435,7 @@ class TvStorage(private val context: Context) {
             backupPrefs.edit()
                 .putString(BACKUP_ATV_CERT, certDerB64)
                 .putString(BACKUP_ATV_KEY, keyDerB64)
-                .commit()
+                .apply()
             context.dataStore.edit { preferences ->
                 preferences[keyAtvCert] = certDerB64
                 preferences[keyAtvKey] = keyDerB64

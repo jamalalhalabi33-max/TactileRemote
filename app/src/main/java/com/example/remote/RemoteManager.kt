@@ -54,11 +54,20 @@ class RemoteManager(
     @Volatile
     private var isManuallyDisconnected = false
 
-    // Dedicated key queue on tap path
-    private val keyChannel = Channel<Key>(
+    // Dedicated strict-FIFO queue for taps, keyDown, and keyUp events
+    private sealed interface KeyAction {
+        data class Tap(val key: Key) : KeyAction
+        data class Down(val key: Key) : KeyAction
+        data class Up(val key: Key) : KeyAction
+    }
+
+    private val keyChannel = Channel<KeyAction>(
         capacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
+
+    @Volatile
+    private var pendingOfflineOkDown = false
 
     // Strict FIFO queue for real-time IME text edits, backspaces, and enter
     private val imeChannel = Channel<() -> Unit>(capacity = Channel.UNLIMITED)
@@ -75,9 +84,13 @@ class RemoteManager(
         registerNetworkCallback()
 
         scope.launch(Dispatchers.IO) {
-            for (key in keyChannel) {
+            for (action in keyChannel) {
                 try {
-                    processKey(key)
+                    when (action) {
+                        is KeyAction.Tap -> processKey(action.key)
+                        is KeyAction.Down -> processKeyDown(action.key)
+                        is KeyAction.Up -> processKeyUp(action.key)
+                    }
                 } catch (e: Exception) {
                     Log.e(TAG, "Error processing key event: ${e.message}", e)
                 }
@@ -154,20 +167,12 @@ class RemoteManager(
     }
 
     fun sendKey(key: Key): Boolean {
-        return keyChannel.trySend(key).isSuccess
+        return keyChannel.trySend(KeyAction.Tap(key)).isSuccess
     }
 
     fun sendKeyDown(key: Key) {
         if (key == Key.OK) {
-            val controller = activeController
-            val state = _connectionState.value
-            if (controller != null && state is ConnectionState.Connected) {
-                scope.launch {
-                    controller.sendKeyDown(key)
-                }
-            } else {
-                sendKey(key)
-            }
+            keyChannel.trySend(KeyAction.Down(key))
         } else {
             sendKey(key)
         }
@@ -175,18 +180,16 @@ class RemoteManager(
 
     fun sendKeyUp(key: Key) {
         if (key == Key.OK) {
-            val controller = activeController
-            val state = _connectionState.value
-            if (controller != null && state is ConnectionState.Connected) {
-                scope.launch {
-                    controller.sendKeyUp(key)
-                }
-            }
+            keyChannel.trySend(KeyAction.Up(key))
         }
     }
 
     fun sendPointerMove(dx: Float, dy: Float, down: Boolean = false) {
         activeController?.sendPointerMove(dx, dy, down)
+    }
+
+    fun sendPointerDown(down: Boolean) {
+        activeController?.sendPointerDown(down)
     }
 
     fun sendPointerClick() {
@@ -232,6 +235,32 @@ class RemoteManager(
         activeController?.setKeyboardActive(active)
     }
 
+    private fun processKeyDown(key: Key) {
+        val controller = activeController
+        val state = _connectionState.value
+        if (controller != null && state is ConnectionState.Connected) {
+            pendingOfflineOkDown = false
+            controller.sendKeyDown(key)
+        } else {
+            pendingOfflineOkDown = (key == Key.OK)
+            if (controller != null && (state is ConnectionState.Disconnected || state is ConnectionState.Error)) {
+                reconnectImmediatelyIfNeeded()
+            }
+        }
+    }
+
+    private fun processKeyUp(key: Key) {
+        val controller = activeController
+        val state = _connectionState.value
+        if (controller != null && state is ConnectionState.Connected) {
+            pendingOfflineOkDown = false
+            controller.sendKeyUp(key)
+        } else if (pendingOfflineOkDown && key == Key.OK) {
+            pendingOfflineOkDown = false
+            processKey(Key.OK)
+        }
+    }
+
     private fun processKey(key: Key) {
         val controller = activeController
         val state = _connectionState.value
@@ -260,11 +289,13 @@ class RemoteManager(
         ) {
             val state = _connectionState.value
             if (state is ConnectionState.Disconnected || state is ConnectionState.Error) {
+                autoReconnectJob?.cancel()
                 scope.launch { activeController?.connect() }
             }
             return
         }
 
+        val hadPreviousController = activeController != null
         isManuallyDisconnected = false
         selectJob?.cancel()
         autoReconnectJob?.cancel()
@@ -277,6 +308,9 @@ class RemoteManager(
         _currentDevice.value = device
 
         selectJob = scope.launch {
+            if (hadPreviousController) {
+                delay(60L)
+            }
             val effectiveDevice = storage.resolveDevice(device)
             _currentDevice.value = effectiveDevice
             storage.saveDevice(effectiveDevice)
@@ -285,13 +319,14 @@ class RemoteManager(
                 TvBrand.LG_WEBOS -> LgWebOsController(
                     device = effectiveDevice,
                     onClientKeyUpdated = { newKey ->
-                        scope.launch {
-                            val keyOrNull = if (newKey.isEmpty()) null else newKey
-                            val updatedTarget = effectiveDevice.copy(clientKey = keyOrNull)
-                            storage.saveClientKey(updatedTarget, keyOrNull)
-                            val currentDev = _currentDevice.value
-                            if (currentDev != null && currentDev.id == effectiveDevice.id) {
-                                _currentDevice.value = currentDev.copy(clientKey = keyOrNull)
+                        if (newKey.isNotBlank()) {
+                            scope.launch {
+                                val updatedTarget = effectiveDevice.copy(clientKey = newKey)
+                                storage.saveClientKey(updatedTarget, newKey)
+                                val currentDev = _currentDevice.value
+                                if (currentDev != null && currentDev.id == effectiveDevice.id) {
+                                    _currentDevice.value = currentDev.copy(clientKey = newKey)
+                                }
                             }
                         }
                     },
@@ -309,13 +344,14 @@ class RemoteManager(
                     device = effectiveDevice,
                     storage = storage,
                     onClientKeyUpdated = { newKey ->
-                        scope.launch {
-                            val keyOrNull = if (newKey.isEmpty()) null else newKey
-                            val updatedTarget = effectiveDevice.copy(clientKey = keyOrNull)
-                            storage.saveClientKey(updatedTarget, keyOrNull)
-                            val currentDev = _currentDevice.value
-                            if (currentDev != null && currentDev.id == effectiveDevice.id) {
-                                _currentDevice.value = currentDev.copy(clientKey = keyOrNull)
+                        if (newKey.isNotBlank()) {
+                            scope.launch {
+                                val updatedTarget = effectiveDevice.copy(clientKey = newKey)
+                                storage.saveClientKey(updatedTarget, newKey)
+                                val currentDev = _currentDevice.value
+                                if (currentDev != null && currentDev.id == effectiveDevice.id) {
+                                    _currentDevice.value = currentDev.copy(clientKey = newKey)
+                                }
                             }
                         }
                     }

@@ -69,10 +69,16 @@ class LgWebOsController(
     private var activePointerSocket: WebSocket? = null
 
     @Volatile
+    private var isConnectingPointerSocket = false
+
+    @Volatile
     private var pointerSocketPath: String? = null
 
     @Volatile
     private var currentClientKey: String? = device.clientKey?.takeIf { it.isNotBlank() }
+
+    @Volatile
+    private var omitClientKeyOnAttempt = false
 
     @Volatile
     private var preferredPort: Int = if (device.port == 3000) 3000 else 3001
@@ -88,6 +94,21 @@ class LgWebOsController(
     private data class PendingPointerFrame(val frame: String, val timestamp: Long)
     private val pendingPointerFrames = ArrayDeque<PendingPointerFrame>(8)
     private val pointerLock = Any()
+
+    // Smooth ~70Hz integer pointer & scroll coalescing with fractional remainder retention
+    private val pointerCoalesceLock = Any()
+    private val pointerAccumulator = PointerCoalescer()
+    private var pointerMoveFlushJob: Job? = null
+    private var pointerScrollFlushJob: Job? = null
+
+    // Deferred OK press/long-press handling for LG webOS
+    private val okHoldLock = Any()
+    private var isOkPressed = false
+    private var okLongPressTriggered = false
+    private var okLongPressJob: Job? = null
+
+    // Optional test sink for deterministic unit testing without a live WebSocket
+    internal var testPointerFrameSink: ((String) -> Unit)? = null
 
     private sealed interface PendingImeOp {
         data class InsertText(val text: String) : PendingImeOp
@@ -150,7 +171,7 @@ class LgWebOsController(
                     return
                 }
                 preferredPort = port
-                if (currentClientKey.isNullOrEmpty()) {
+                if (currentClientKey.isNullOrEmpty() || omitClientKeyOnAttempt) {
                     _connectionState.value = ConnectionState.PairingRequired(
                         prompt = "Accept prompt on your TV screen",
                         brand = TvBrand.LG_WEBOS
@@ -208,6 +229,7 @@ class LgWebOsController(
 
         val ptr = activePointerSocket
         activePointerSocket = null
+        isConnectingPointerSocket = false
         try {
             ptr?.cancel()
             ptr?.close(1000, "Reset")
@@ -217,11 +239,24 @@ class LgWebOsController(
         synchronized(pointerLock) {
             pendingPointerFrames.clear()
         }
+        synchronized(pointerCoalesceLock) {
+            pointerMoveFlushJob?.cancel()
+            pointerMoveFlushJob = null
+            pointerScrollFlushJob?.cancel()
+            pointerScrollFlushJob = null
+            pointerAccumulator.reset()
+        }
+        synchronized(okHoldLock) {
+            okLongPressJob?.cancel()
+            okLongPressJob = null
+            isOkPressed = false
+            okLongPressTriggered = false
+        }
         clearImeQueue()
     }
 
     private fun sendRegistration(webSocket: WebSocket) {
-        val key = currentClientKey?.takeIf { it.isNotBlank() }
+        val key = if (omitClientKeyOnAttempt) null else currentClientKey?.takeIf { it.isNotBlank() }
         val regMsg = JSONObject().apply {
             put("type", "register")
             put("id", "register_0")
@@ -314,9 +349,10 @@ class LgWebOsController(
 
     private fun handleRegistrationRejected(webSocket: WebSocket, reason: String) {
         if (isDisposed || webSocket !== activeCommandSocket) return
-        Log.w(TAG, "Registration key rejected ($reason) - clearing client-key and re-pairing")
-        currentClientKey = null
-        onClientKeyUpdated("")
+        // Never wipe persisted pairing key in storage on transient wakeup/401 responses;
+        // only omit client-key on the immediate re-prompt attempt and update storage if a new key is issued.
+        Log.w(TAG, "Registration key rejected ($reason) - requesting fresh TV prompt while preserving stored key")
+        omitClientKeyOnAttempt = true
         isRegistered = false
         _connectionState.value = ConnectionState.PairingRequired(
             prompt = "Accept prompt on your TV screen",
@@ -324,7 +360,7 @@ class LgWebOsController(
         )
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            delay(300)
+            delay(350)
             if (!isDisposed) {
                 connect(force = true)
             }
@@ -428,6 +464,7 @@ class LgWebOsController(
 
     private fun onRegistrationSucceeded(webSocket: WebSocket, key: String?, port: Int) {
         isRegistered = true
+        omitClientKeyOnAttempt = false
         if (!key.isNullOrEmpty()) {
             currentClientKey = key
             onClientKeyUpdated(key)
@@ -549,7 +586,8 @@ class LgWebOsController(
     }
 
     private fun connectPointerSocket(socketPath: String) {
-        if (isDisposed) return
+        if (isDisposed || isConnectingPointerSocket) return
+        isConnectingPointerSocket = true
         val old = activePointerSocket
         activePointerSocket = null
         try {
@@ -558,12 +596,13 @@ class LgWebOsController(
 
         val request = Request.Builder().url(socketPath).build()
         lateinit var createdPtr: WebSocket
-        createdPtr = sharedHttpClient.newWebSocket(request, object : WebSocketListener() {
+        createdPtr = pointerHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (isDisposed || webSocket !== activePointerSocket) {
                     webSocket.close(1000, "Stale")
                     return
                 }
+                isConnectingPointerSocket = false
                 Log.d(TAG, "Pointer socket connected")
                 flushPendingPointerFrames(webSocket)
             }
@@ -571,6 +610,7 @@ class LgWebOsController(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (isDisposed || webSocket !== activePointerSocket) return
                 Log.w(TAG, "Pointer socket failure: ${t.message}")
+                isConnectingPointerSocket = false
                 activePointerSocket = null
                 if (isRegistered && _connectionState.value is ConnectionState.Connected) {
                     scope.launch {
@@ -585,6 +625,7 @@ class LgWebOsController(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isDisposed || webSocket !== activePointerSocket) return
                 Log.d(TAG, "Pointer socket closed: $reason")
+                isConnectingPointerSocket = false
                 activePointerSocket = null
                 if (isRegistered && _connectionState.value is ConnectionState.Connected) {
                     scope.launch {
@@ -616,7 +657,13 @@ class LgWebOsController(
     }
 
     private fun dispatchPointerFrame(frame: String, queueIfUnavailable: Boolean) {
-        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
+        if (isDisposed) return
+        val sink = testPointerFrameSink
+        if (sink != null) {
+            sink(frame)
+            return
+        }
+        if (_connectionState.value !is ConnectionState.Connected) return
         val ptr = activePointerSocket
         if (ptr != null && ptr.send(frame)) {
             return
@@ -638,7 +685,7 @@ class LgWebOsController(
     }
 
     override fun send(key: Key) {
-        if (isDisposed || _connectionState.value !is ConnectionState.Connected) {
+        if (isDisposed || (testPointerFrameSink == null && _connectionState.value !is ConnectionState.Connected)) {
             Log.w(TAG, "Cannot send key before connection is registered")
             return
         }
@@ -652,7 +699,6 @@ class LgWebOsController(
                     Key.OK -> "ENTER"
                     Key.BACK -> "BACK"
                     Key.HOME -> "HOME"
-                    else -> "ENTER"
                 }
                 val frame = "type:button\nname:$btnName\n\n"
                 dispatchPointerFrame(frame, queueIfUnavailable = true)
@@ -669,23 +715,129 @@ class LgWebOsController(
         }
     }
 
-    // Pointer / Mouse Control for LG Magic Remote
+    override fun sendKeyDown(key: Key) {
+        if (key != Key.OK) {
+            send(key)
+            return
+        }
+        if (isDisposed || (testPointerFrameSink == null && _connectionState.value !is ConnectionState.Connected)) {
+            return
+        }
+        // Defer ENTER until release so holding OK doesn't fire a premature click;
+        // once held past the long-press threshold, engage pointer button-down hold.
+        synchronized(okHoldLock) {
+            okLongPressJob?.cancel()
+            isOkPressed = true
+            okLongPressTriggered = false
+            okLongPressJob = scope.launch {
+                delay(OK_LONG_PRESS_THRESHOLD_MS)
+                val shouldEngageHold = synchronized(okHoldLock) {
+                    if (isOkPressed && !isDisposed) {
+                        okLongPressTriggered = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldEngageHold) {
+                    sendPointerDown(down = true)
+                }
+            }
+        }
+    }
+
+    override fun sendKeyUp(key: Key) {
+        if (key != Key.OK) return
+        val wasPressed: Boolean
+        val wasLongPress: Boolean
+        synchronized(okHoldLock) {
+            okLongPressJob?.cancel()
+            okLongPressJob = null
+            wasPressed = isOkPressed
+            wasLongPress = okLongPressTriggered
+            isOkPressed = false
+            okLongPressTriggered = false
+        }
+        if (!wasPressed || isDisposed) return
+        if (wasLongPress) {
+            sendPointerDown(down = false)
+        } else {
+            send(Key.OK)
+        }
+    }
+
+    // Pointer / Mouse Control for LG Magic Remote (coalesced ~70Hz integer frames)
     override fun sendPointerMove(dx: Float, dy: Float, down: Boolean) {
-        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
-        val d = if (down) 1 else 0
-        val frame = "type:move\ndx:$dx\ndy:$dy\ndown:$d\n\n"
-        dispatchPointerFrame(frame, queueIfUnavailable = false)
+        if (isDisposed || (testPointerFrameSink == null && _connectionState.value !is ConnectionState.Connected)) return
+        val now = System.currentTimeMillis()
+        var immediateFrame: String? = null
+        synchronized(pointerCoalesceLock) {
+            val downChanged = down != pointerAccumulator.lastSentDown
+            pointerAccumulator.addMove(dx, dy, down)
+            val elapsed = now - pointerAccumulator.lastMoveSentAtMs
+            if (downChanged || elapsed >= POINTER_MOVE_INTERVAL_MS) {
+                pointerMoveFlushJob?.cancel()
+                pointerMoveFlushJob = null
+                immediateFrame = pointerAccumulator.drainMoveFrame(now)
+            } else if (pointerMoveFlushJob?.isActive != true) {
+                val waitMs = (POINTER_MOVE_INTERVAL_MS - elapsed).coerceAtLeast(1L)
+                pointerMoveFlushJob = scope.launch {
+                    delay(waitMs)
+                    val deferredFrame = synchronized(pointerCoalesceLock) {
+                        pointerMoveFlushJob = null
+                        pointerAccumulator.drainMoveFrame(System.currentTimeMillis())
+                    }
+                    if (deferredFrame != null) {
+                        dispatchPointerFrame(deferredFrame, queueIfUnavailable = false)
+                    }
+                }
+            }
+        }
+        immediateFrame?.let { dispatchPointerFrame(it, queueIfUnavailable = false) }
+    }
+
+    override fun sendPointerDown(down: Boolean) {
+        if (isDisposed || (testPointerFrameSink == null && _connectionState.value !is ConnectionState.Connected)) return
+        val frame = synchronized(pointerCoalesceLock) {
+            pointerMoveFlushJob?.cancel()
+            pointerMoveFlushJob = null
+            pointerAccumulator.addMove(0f, 0f, down)
+            pointerAccumulator.drainMoveFrame(System.currentTimeMillis(), forceDownEmit = true)
+        }
+        if (frame != null) {
+            dispatchPointerFrame(frame, queueIfUnavailable = true)
+        }
     }
 
     override fun sendPointerClick() {
-        if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
+        if (isDisposed || (testPointerFrameSink == null && _connectionState.value !is ConnectionState.Connected)) return
         dispatchPointerFrame("type:click\n\n", queueIfUnavailable = true)
     }
 
     override fun sendPointerScroll(dx: Float, dy: Float) {
         if (isDisposed || _connectionState.value !is ConnectionState.Connected) return
-        val frame = "type:scroll\ndx:$dx\ndy:$dy\n\n"
-        dispatchPointerFrame(frame, queueIfUnavailable = false)
+        val now = System.currentTimeMillis()
+        var immediateFrame: String? = null
+        synchronized(pointerCoalesceLock) {
+            pointerAccumulator.addScroll(dx, dy)
+            val elapsed = now - pointerAccumulator.lastScrollSentAtMs
+            if (elapsed >= POINTER_SCROLL_INTERVAL_MS) {
+                immediateFrame = pointerAccumulator.drainScrollFrame(now)
+            } else if (pointerScrollFlushJob?.isActive != true) {
+                val waitMs = (POINTER_SCROLL_INTERVAL_MS - elapsed).coerceAtLeast(1L)
+                pointerScrollFlushJob = scope.launch {
+                    delay(waitMs)
+                    val deferredFrame = synchronized(pointerCoalesceLock) {
+                        pointerScrollFlushJob = null
+                        pointerAccumulator.drainScrollFrame(System.currentTimeMillis())
+                    }
+                    if (deferredFrame != null) {
+                        dispatchPointerFrame(deferredFrame, queueIfUnavailable = false)
+                    }
+                }
+            }
+        }
+        immediateFrame?.let { dispatchPointerFrame(it, queueIfUnavailable = false) }
     }
 
     override fun sendText(text: String) {
@@ -856,6 +1008,76 @@ class LgWebOsController(
 
     companion object {
         private const val TAG = "LgWebOsController"
+        private const val POINTER_MOVE_INTERVAL_MS = 14L
+        private const val POINTER_SCROLL_INTERVAL_MS = 22L
+        internal const val OK_LONG_PRESS_THRESHOLD_MS = 420L
+
+        /**
+         * Accumulates sub-pixel pointer and scroll deltas and emits integer webOS frames
+         * while retaining fractional remainders so slow cursor movement stays smooth and accurate.
+         */
+        internal class PointerCoalescer {
+            var accumMoveDx: Float = 0f
+                private set
+            var accumMoveDy: Float = 0f
+                private set
+            var lastDown: Boolean = false
+                private set
+            var lastSentDown: Boolean = false
+                private set
+            var lastMoveSentAtMs: Long = 0L
+                private set
+
+            var accumScrollDx: Float = 0f
+                private set
+            var accumScrollDy: Float = 0f
+                private set
+            var lastScrollSentAtMs: Long = 0L
+                private set
+
+            fun addMove(dx: Float, dy: Float, down: Boolean) {
+                accumMoveDx += dx
+                accumMoveDy += dy
+                lastDown = down
+            }
+
+            fun drainMoveFrame(nowMs: Long, forceDownEmit: Boolean = false): String? {
+                val intDx = accumMoveDx.toInt()
+                val intDy = accumMoveDy.toInt()
+                val downChanged = lastDown != lastSentDown
+                if (intDx == 0 && intDy == 0 && !downChanged && !forceDownEmit) return null
+                accumMoveDx -= intDx
+                accumMoveDy -= intDy
+                lastMoveSentAtMs = nowMs
+                lastSentDown = lastDown
+                val d = if (lastDown) 1 else 0
+                return "type:move\ndx:$intDx\ndy:$intDy\ndown:$d\n\n"
+            }
+
+            fun addScroll(dx: Float, dy: Float) {
+                accumScrollDx += dx
+                accumScrollDy += dy
+            }
+
+            fun drainScrollFrame(nowMs: Long): String? {
+                val intDx = accumScrollDx.toInt()
+                val intDy = accumScrollDy.toInt()
+                if (intDx == 0 && intDy == 0) return null
+                accumScrollDx -= intDx
+                accumScrollDy -= intDy
+                lastScrollSentAtMs = nowMs
+                return "type:scroll\ndx:$intDx\ndy:$intDy\n\n"
+            }
+
+            fun reset() {
+                accumMoveDx = 0f
+                accumMoveDy = 0f
+                lastDown = false
+                lastSentDown = false
+                accumScrollDx = 0f
+                accumScrollDy = 0f
+            }
+        }
 
         private class TcpNoDelaySocketFactory(
             private val delegate: SocketFactory = getDefault()
@@ -899,30 +1121,47 @@ class LgWebOsController(
                 configure(delegate.createSocket(address, port, localAddress, localPort))
         }
 
-        private val sharedHttpClient: OkHttpClient by lazy {
-            val trustManager = object : X509TrustManager {
+        private val trustAllManager: X509TrustManager by lazy {
+            object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
                 override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
                 override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
             }
+        }
+
+        private val sharedSslSocketFactory: SSLSocketFactory by lazy {
             val sslContext = SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
+                init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())
             }
+            TcpNoDelaySSLSocketFactory(sslContext.socketFactory)
+        }
+
+        private val sharedConnectionPool: ConnectionPool by lazy {
+            ConnectionPool(8, 2, TimeUnit.MINUTES)
+        }
+
+        private val sharedHttpClient: OkHttpClient by lazy {
             val dispatcher = Dispatcher().apply {
                 maxRequests = 64
                 maxRequestsPerHost = 16
             }
             OkHttpClient.Builder()
                 .dispatcher(dispatcher)
-                .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .connectionPool(sharedConnectionPool)
                 .socketFactory(TcpNoDelaySocketFactory())
-                .sslSocketFactory(TcpNoDelaySSLSocketFactory(sslContext.socketFactory), trustManager)
+                .sslSocketFactory(sharedSslSocketFactory, trustAllManager)
                 .hostnameVerifier { _, _ -> true }
                 .pingInterval(15, TimeUnit.SECONDS)
                 .connectTimeout(3000, TimeUnit.MILLISECONDS)
                 .writeTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        private val pointerHttpClient: OkHttpClient by lazy {
+            sharedHttpClient.newBuilder()
+                .pingInterval(0, TimeUnit.MILLISECONDS)
                 .build()
         }
     }

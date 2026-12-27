@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -51,7 +52,10 @@ import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.LightDpadRingBottom
 import com.example.ui.theme.LightDpadRingTop
 import com.example.ui.theme.LocalThemeIsDark
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.hypot
 
 @Composable
@@ -60,10 +64,12 @@ fun TouchpadDisc(
     onPointerMove: (dx: Float, dy: Float, down: Boolean) -> Unit,
     onPointerClick: () -> Unit,
     onPointerScroll: (dx: Float, dy: Float) -> Unit,
+    onPointerDown: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = LocalThemeIsDark.current
     val scope = rememberCoroutineScope()
+    val view = LocalView.current
 
     val scaleAnim = remember { Animatable(1f) }
     var touchPos by remember { mutableStateOf<Offset?>(null) }
@@ -116,16 +122,26 @@ fun TouchpadDisc(
             .testTag("touchpad_disc")
             .semantics {
                 role = Role.Button
-                contentDescription = "LG Magic Remote circular touchpad. Drag to move pointer, tap to click."
+                contentDescription = "LG Magic Remote circular touchpad. Drag to move pointer, tap to click, hold to long-click."
             }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
-                    val startTime = System.currentTimeMillis()
+                    val startTime = down.uptimeMillis
+                    var lastEventTime = down.uptimeMillis
                     var lastX = down.position.x
                     var lastY = down.position.y
-                    var totalMoved = 0f
+                    var lastScrollX = down.position.x
+                    var lastScrollY = down.position.y
+                    var wasTwoFinger = false
+                    var hadMultiTouch = false
+                    var totalMovedPx = 0f
+                    var isPointerHeld = false
+                    var exitedCleanly = false
+
+                    val tapSlopPx = maxOf(viewConfiguration.touchSlop, 12.dp.toPx())
+                    val invDensity = 1f / density
 
                     touchPos = down.position
                     scope.launch {
@@ -133,58 +149,127 @@ fun TouchpadDisc(
                         launch { scaleAnim.animateTo(0.985f, spring(stiffness = 800f)) }
                     }
 
-                    // Pointer sensitivity multiplier (empirically calibrated for responsive 4K TV navigation)
-                    val sensitivity = 1.35f
-
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val currentPointers = event.changes.filter { it.pressed }
-                        if (currentPointers.isEmpty()) break
-
-                        if (currentPointers.size == 1) {
-                            val change = currentPointers[0]
-                            val curX = change.position.x
-                            val curY = change.position.y
-                            val dx = (curX - lastX) * sensitivity
-                            val dy = (curY - lastY) * sensitivity
-                            val stepDist = hypot(curX - lastX, curY - lastY)
-                            totalMoved += stepDist
-
-                            if (stepDist > 0.5f) {
-                                onPointerMove(dx, dy, false)
-                                touchPos = change.position
-                            }
-                            lastX = curX
-                            lastY = curY
-                            change.consume()
-                        } else if (currentPointers.size >= 2) {
-                            // Two-finger vertical scroll
-                            val change1 = currentPointers[0]
-                            val dy = (change1.position.y - lastY) * sensitivity
-                            if (kotlin.math.abs(dy) > 1f) {
-                                onPointerScroll(0f, dy * 0.5f)
-                            }
-                            lastY = change1.position.y
-                            currentPointers.forEach { it.consume() }
+                    var holdJob: Job? = scope.launch {
+                        delay(360L)
+                        if (!hadMultiTouch && totalMovedPx < tapSlopPx) {
+                            isPointerHeld = true
+                            TactileHaptics.longPress(view)
+                            onPointerDown(true)
+                            launch { glowAlpha.animateTo(0.55f, tween(120)) }
+                            launch { scaleAnim.animateTo(0.965f, spring(stiffness = 700f)) }
                         }
                     }
 
-                    val elapsed = System.currentTimeMillis() - startTime
-                    // If finger barely moved and released quickly -> TAP TO CLICK
-                    if (totalMoved < 15f && elapsed < 280) {
-                        onPointerClick()
-                    }
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val currentPointers = event.changes.filter { it.pressed }
+                            if (currentPointers.isEmpty()) break
 
-                    scope.launch {
-                        launch { glowAlpha.animateTo(0f, tween(200)) }
-                        launch {
-                            scaleAnim.animateTo(
-                                1f,
-                                spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
-                            )
+                            if (currentPointers.size == 1) {
+                                val change = currentPointers[0]
+                                val curX = change.position.x
+                                val curY = change.position.y
+                                if (wasTwoFinger) {
+                                    // Reset single-finger anchor seamlessly when second finger lifts
+                                    wasTwoFinger = false
+                                    lastX = curX
+                                    lastY = curY
+                                    lastEventTime = change.uptimeMillis
+                                    touchPos = change.position
+                                    change.consume()
+                                    continue
+                                }
+
+                                val rawDxPx = curX - lastX
+                                val rawDyPx = curY - lastY
+                                val stepPx = hypot(rawDxPx, rawDyPx)
+                                totalMovedPx += stepPx
+
+                                if (!isPointerHeld && totalMovedPx >= tapSlopPx) {
+                                    holdJob?.cancel()
+                                    holdJob = null
+                                }
+
+                                if (stepPx > 0.1f) {
+                                    val dtMs = (change.uptimeMillis - lastEventTime).coerceIn(1L, 50L)
+                                    val dxDp = rawDxPx * invDensity
+                                    val dyDp = rawDyPx * invDensity
+                                    val stepDp = stepPx * invDensity
+                                    val dpPerMs = stepDp / dtMs.toFloat()
+
+                                    // Ballistic acceleration: slow micro-aiming (~2.4x/dp) -> fast flick (~6.2x/dp)
+                                    val speedNorm = ((dpPerMs - 0.12f) / 1.08f).coerceIn(0f, 1f)
+                                    val gain = 2.4f + 3.8f * speedNorm * (0.6f + 0.4f * speedNorm)
+                                    onPointerMove(dxDp * gain, dyDp * gain, isPointerHeld)
+                                    touchPos = change.position
+                                }
+                                lastX = curX
+                                lastY = curY
+                                lastEventTime = change.uptimeMillis
+                                change.consume()
+                            } else {
+                                hadMultiTouch = true
+                                holdJob?.cancel()
+                                holdJob = null
+                                if (isPointerHeld) {
+                                    isPointerHeld = false
+                                    onPointerDown(false)
+                                }
+                                val p1 = currentPointers[0].position
+                                val p2 = currentPointers[1].position
+                                val avgX = (p1.x + p2.x) * 0.5f
+                                val avgY = (p1.y + p2.y) * 0.5f
+                                if (!wasTwoFinger) {
+                                    wasTwoFinger = true
+                                    lastScrollX = avgX
+                                    lastScrollY = avgY
+                                } else {
+                                    val dxDp = (avgX - lastScrollX) * invDensity
+                                    val dyDp = (avgY - lastScrollY) * invDensity
+                                    if (abs(dxDp) > 0.25f || abs(dyDp) > 0.25f) {
+                                        onPointerScroll(dxDp * 1.4f, dyDp * 1.4f)
+                                    }
+                                    lastScrollX = avgX
+                                    lastScrollY = avgY
+                                }
+                                lastEventTime = currentPointers[0].uptimeMillis
+                                currentPointers.forEach { it.consume() }
+                            }
                         }
+
+                        exitedCleanly = true
+                        holdJob?.cancel()
+                        holdJob = null
+                        if (isPointerHeld) {
+                            isPointerHeld = false
+                            onPointerDown(false)
+                        } else {
+                            val elapsed = android.os.SystemClock.uptimeMillis() - startTime
+                            // Quick tap inside calibrated slop -> TAP TO CLICK
+                            if (!hadMultiTouch && totalMovedPx < tapSlopPx && elapsed < 360L) {
+                                TactileHaptics.dpadTick(view)
+                                onPointerClick()
+                            }
+                        }
+                    } finally {
+                        holdJob?.cancel()
+                        holdJob = null
+                        if (!exitedCleanly && isPointerHeld) {
+                            isPointerHeld = false
+                            onPointerDown(false)
+                        }
+                        scope.launch {
+                            launch { glowAlpha.animateTo(0f, tween(200)) }
+                            launch {
+                                scaleAnim.animateTo(
+                                    1f,
+                                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
+                                )
+                            }
+                        }
+                        touchPos = null
                     }
-                    touchPos = null
                 }
             },
         contentAlignment = Alignment.Center
@@ -240,7 +325,7 @@ fun TouchpadDisc(
                 color = (if (isDark) Color.White else Color(0xFFEAEAEA)).copy(alpha = 0.55f)
             )
             Text(
-                text = "Tap to click",
+                text = "Tap to click · Hold to long-click",
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                 color = (if (isDark) Color.White else Color(0xFFEAEAEA)).copy(alpha = 0.35f)
             )

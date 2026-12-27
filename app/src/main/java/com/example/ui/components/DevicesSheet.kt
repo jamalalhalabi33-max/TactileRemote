@@ -236,7 +236,7 @@ fun DevicesSheet(
                 val existNorm = norm(existing.name)
                 if (existNorm.isEmpty() || candNorm.isEmpty()) return@indexOfFirst false
                 existNorm == candNorm ||
-                        (existNorm != "androidtv" && existNorm != "lgwebostv" &&
+                        (existNorm !in setOf("androidtv", "googletv", "chromecast", "lgwebostv", "lgtv", "lgsmarttv") &&
                                 (existNorm.contains(candNorm) || candNorm.contains(existNorm)))
             }
 
@@ -654,8 +654,10 @@ private fun DeviceRow(
 ) {
     val isDark = LocalThemeIsDark.current
     val isSuccess = isSelected && connectionState is ConnectionState.Connected
-    val isPairing = isSelected && connectionState is ConnectionState.PairingRequired
-    val isError = isSelected && connectionState is ConnectionState.Error
+    val pairingState = if (isSelected && connectionState is ConnectionState.PairingRequired) connectionState else null
+    val errorState = if (isSelected && connectionState is ConnectionState.Error) connectionState else null
+    val isPairing = pairingState != null
+    val isError = errorState != null
 
     val shakeOffset = remember { Animatable(0f) }
     LaunchedEffect(isError) {
@@ -788,8 +790,7 @@ private fun DeviceRow(
             }
         }
 
-        if (isPairing) {
-            val pairingState = connectionState as ConnectionState.PairingRequired
+        if (pairingState != null) {
             Spacer(modifier = Modifier.height(14.dp))
             if (pairingState.brand == TvBrand.LG_WEBOS) {
                 Box(
@@ -812,8 +813,8 @@ private fun DeviceRow(
             }
         }
 
-        if (isError) {
-            val errorMsg = (connectionState as ConnectionState.Error).message
+        if (errorState != null) {
+            val errorMsg = errorState.message
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = errorMsg,
